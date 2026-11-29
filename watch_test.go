@@ -46,6 +46,13 @@ const (
 	// helper begins the ways that are not a program under watch: a process a
 	// test needs, which calls no Watch.
 	helper = "helper: "
+
+	// The ways of a program that says which process it is before it calls
+	// Watch, where its watcher is still the same program and says so too:
+	// that is how a test knows the watcher's process, which Watch tells no
+	// one.
+	saysWhoAndFaults = "says which process it is, then faults"
+	saysWhoAndStays  = "says which process it is, then stays"
 )
 
 func TestMain(m *testing.M) {
@@ -74,6 +81,10 @@ func program(way string) int {
 		config.CrashDelivery = within
 	}
 
+	if way == saysWhoAndFaults || way == saysWhoAndStays {
+		fmt.Fprintf(os.Stderr, "process %d is at Watch\n", os.Getpid())
+	}
+
 	telemetry.Watch(config)
 
 	fmt.Fprintf(os.Stdout, "the program is %d\n", os.Getpid())
@@ -86,8 +97,10 @@ func program(way string) int {
 		go func() { panic("oops, in another goroutine") }()
 
 		time.Sleep(patient)
-	case "faults":
+	case "faults", saysWhoAndFaults:
 		guarded(nil)
+	case saysWhoAndStays:
+		time.Sleep(patient)
 	case "recovers a fault":
 		exporter := telemetry.New(config)
 

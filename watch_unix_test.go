@@ -3,9 +3,14 @@
 package telemetry_test
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -140,4 +145,93 @@ func TestTheWatcherIsNotOfTheProgramsGroup(t *testing.T) {
 			ran.output,
 		)
 	}
+}
+
+// watcherOf is the process of the watcher beside the program again, once
+// both have said which process they are: the one that is not the program.
+func watcherOf(t *testing.T, again *exec.Cmd, output *said) int {
+	t.Helper()
+
+	said := regexp.MustCompile(`process (\d+) is at Watch`)
+
+	for deadline := time.Now().Add(patient); ; time.Sleep(time.Millisecond) {
+		for _, found := range said.FindAllStringSubmatch(output.String(), -1) {
+			if pid, err := strconv.Atoi(found[1]); err == nil && pid != again.Process.Pid {
+				return pid
+			}
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the watcher never said which process it is:\n%s", output.String())
+		}
+	}
+}
+
+// TestTheWatcherEndsAtNoOnesWord: a hangup, an interrupt, a quit, a
+// termination and a broken pipe sent to the watcher itself do not end it. It
+// goes on to deliver the report it is at.
+func TestTheWatcherEndsAtNoOnesWord(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+	got.setAnswer(http.StatusServiceUnavailable)
+
+	again, output := start(t, saysWhoAndFaults, got.URL)
+
+	// The watcher's first try has been refused, and its second is a second
+	// away: time enough for a signal to end it, did one end it.
+	got.waitAsked(t)
+
+	watcher := watcherOf(t, again, output)
+
+	for _, sig := range []syscall.Signal{
+		syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGPIPE,
+	} {
+		if err := syscall.Kill(watcher, sig); err != nil {
+			t.Fatalf("%v to the watcher, process %d: %v", sig, watcher, err)
+		}
+	}
+
+	got.setAnswer(0)
+
+	if ran := finish(t, again, output); len(got.records()) != 1 ||
+		strings.Contains(ran.output, "the report of this crash was not delivered") {
+		t.Errorf("%d records after the watcher was sent five signals, want the one of the crash\n%s",
+			len(got.records()), ran.output)
+	}
+}
+
+// TestAWatcherThatEndsBeforeItsProgramIsWaitedFor: the program is its
+// watcher's parent, and a watcher that ends first is not left as a process
+// that has ended and that nobody waited for, there to signal for as long as
+// the program runs.
+func TestAWatcherThatEndsBeforeItsProgramIsWaitedFor(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+
+	again, output := start(t, saysWhoAndStays, got.URL)
+
+	watcher := watcherOf(t, again, output)
+
+	if err := syscall.Kill(watcher, syscall.SIGKILL); err != nil {
+		t.Fatalf("killing the watcher, process %d: %v", watcher, err)
+	}
+
+	// A process that has ended can be signalled until it is waited for.
+	for deadline := time.Now().Add(patient / 4); !errors.Is(syscall.Kill(watcher, 0), syscall.ESRCH); {
+		if time.Now().After(deadline) {
+			t.Error("the watcher has ended and its program has not waited for it")
+
+			break
+		}
+
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := again.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+
+	finish(t, again, output)
 }

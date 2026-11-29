@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -45,6 +46,8 @@ func underFirst() bool { return os.Getppid() == 1 }
 //     sends, an interrupt, it sends the program and not the watcher;
 //   - every signal sent to this process that a program can be sent is sent
 //     on to the program, once;
+//   - a signal this process was started ignoring, the program is started
+//     ignoring;
 //   - the processes whose parent ended before them, which the kernel leaves
 //     to the first process, are waited for;
 //   - a stop asked from the terminal does not hold: nothing can stop the
@@ -92,8 +95,13 @@ func above(config Config) (int, error) {
 	children := make(chan os.Signal, 1)
 	signal.Notify(children, unix.SIGCHLD)
 
+	// A signal this process was started ignoring is one the program is to
+	// start ignoring, and to listen for one here would have it start at the
+	// signal's default: those are listened for once the program has started.
+	ignored, others := apart(passable())
+
 	passed := make(chan os.Signal, 64) //nolint:mnd // room for a burst
-	signal.Notify(passed, passable()...)
+	signal.Notify(passed, others...)
 
 	// #nosec G702 -- this very program, with its own arguments.
 	program, err := os.StartProcess(self, os.Args, &os.ProcAttr{
@@ -119,6 +127,11 @@ func above(config Config) (int, error) {
 
 	// Its status is taken below, with every other child's.
 	_ = program.Release()
+
+	// With none, Notify would listen for every signal there is.
+	if len(ignored) > 0 {
+		signal.Notify(passed, ignored...)
+	}
 
 	// The files the program was started with are the program's alone: a
 	// copy held here would keep a socket bound, and whoever reads the
@@ -147,7 +160,7 @@ func above(config Config) (int, error) {
 	reporting, stop := context.WithCancel(context.Background())
 	defer stop()
 
-	tended := &child{pid: pid, stop: stop}
+	tended := &child{pid: pid, stop: stop, ignored: ignored}
 
 	go tended.pass(passed)
 
@@ -228,8 +241,10 @@ func copies(files ...*os.File) ([]int, error) {
 type child struct {
 	pid int
 	// stop is called for a signal that stops a program, when it comes after
-	// the program has ended.
-	stop func()
+	// the program has ended, but for the ones in ignored: those the first
+	// process was started ignoring stop nothing.
+	stop    func()
+	ignored []os.Signal
 
 	mu     sync.Mutex
 	ended  bool
@@ -250,7 +265,7 @@ func (c *child) pass(passed <-chan os.Signal) {
 		switch {
 		case !c.ended:
 			_ = unix.Kill(c.pid, number)
-		case asked(number) || number == unix.SIGQUIT:
+		case (asked(number) || number == unix.SIGQUIT) && !slices.Contains(c.ignored, sig):
 			c.stop()
 		}
 
@@ -301,6 +316,20 @@ func (c *child) reap() bool {
 	}
 
 	return c.ended
+}
+
+// apart is signals in two: the ones this process was started ignoring, and
+// the others.
+func apart(signals []os.Signal) (ignored, others []os.Signal) {
+	for _, sig := range signals {
+		if signal.Ignored(sig) {
+			ignored = append(ignored, sig)
+		} else {
+			others = append(others, sig)
+		}
+	}
+
+	return ignored, others
 }
 
 // passable is the signals a first process sends on to its program: all of

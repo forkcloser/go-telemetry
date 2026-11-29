@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -28,10 +29,16 @@ import (
 const (
 	leavesAChild     = helper + "leaves a child behind"
 	endsAfterAMoment = helper + "ends after a moment"
+	// What follows it is the way of the program this process then becomes.
+	ignoringAHangup = helper + "ignores a hangup, then "
 )
 
 // onlyHere is the ways a program ends, or goes on, that only Linux has.
 func onlyHere(way string) int {
+	if then, found := strings.CutPrefix(way, ignoringAHangup); found {
+		return ignoring(then)
+	}
+
 	switch way {
 	case leavesAChild:
 		// The child goes on for a moment after its parent has ended.
@@ -61,6 +68,17 @@ func onlyHere(way string) int {
 				return 0
 			}
 		}
+	case "says how it takes a hangup":
+		fmt.Fprintf(os.Stdout, "a hangup is ignored: %t\n", signal.Ignored(syscall.SIGHUP))
+
+		taken := make(chan os.Signal, 1)
+		signal.Notify(taken, syscall.SIGHUP)
+
+		fmt.Fprintln(os.Stdout, "ready")
+
+		<-taken
+
+		fmt.Fprintln(os.Stdout, "took a hangup")
 	case "writes to the file it was given":
 		if _, err := os.NewFile(3, "given").WriteString("written by the program"); err != nil {
 			fmt.Fprintln(os.Stdout, err)
@@ -78,6 +96,26 @@ func onlyHere(way string) int {
 	}
 
 	return 0
+}
+
+// ignoring has this process ignore a hangup and become the program in the
+// way then, in place: a first process that was started ignoring a signal, as
+// one is under whatever started the container that way.
+func ignoring(then string) int {
+	signal.Ignore(syscall.SIGHUP)
+
+	// Set, not added: of a name that comes twice the first is the one read.
+	if err := os.Setenv(programVariable, then); err != nil {
+		fmt.Fprintln(os.Stdout, err)
+
+		return 1
+	}
+
+	err := syscall.Exec(os.Args[0], os.Args, os.Environ())
+
+	fmt.Fprintln(os.Stdout, err)
+
+	return 1
 }
 
 // orphaned has a process end before its child, which leaves the child to the
@@ -291,6 +329,71 @@ func TestTheFirstProcessPassesItsSignalsOn(t *testing.T) {
 			"a program stopped by a signal it handles: %s, %d records; want exit status 0 and none",
 			ran.ended,
 			len(got.records()),
+		)
+	}
+}
+
+// TestTheProgramStartsIgnoringWhatTheFirstProcessDid: a signal the container
+// was started ignoring is ignored by the program when it starts, as it would
+// be were the program the first process; and once the program listens for
+// it, the first process passes it on as it does any other.
+func TestTheProgramStartsIgnoringWhatTheFirstProcessDid(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+
+	again, output := prepare(t, ignoringAHangup+"says how it takes a hangup", got.URL)
+
+	asFirst(t, again)
+
+	output.waitFor(t, "ready")
+
+	if !strings.Contains(output.String(), "a hangup is ignored: true") {
+		t.Errorf("the program of a first process started ignoring a hangup does not ignore one:\n%s", output.String())
+	}
+
+	if err := again.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+
+	output.waitFor(t, "took a hangup")
+
+	if ran := finish(t, again, output); ran.status != 0 || len(got.records()) != 0 {
+		t.Errorf("a program that ends once it took a hangup: %s, %d records; want exit status 0 and none",
+			ran.ended, len(got.records()))
+	}
+}
+
+// TestASignalTheFirstProcessIgnoresDoesNotEndTheReport: after a crash a
+// hangup stops a first process at its report, but not one that was started
+// ignoring it.
+func TestASignalTheFirstProcessIgnoresDoesNotEndTheReport(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+	got.setAnswer(http.StatusServiceUnavailable)
+
+	again, output := prepare(t, ignoringAHangup+"faults", got.URL)
+
+	asFirst(t, again)
+
+	// The watcher's first try has been refused, and its second is a second
+	// away: time enough for a hangup to stop it, did it stop it.
+	got.waitAsked(t)
+
+	if err := again.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+
+	got.setAnswer(0)
+
+	if ran := finish(t, again, output); ran.status != 2 || len(got.records()) != 1 ||
+		strings.Contains(ran.output, "the report of this crash was not delivered") {
+		t.Errorf(
+			"a hangup sent to a first process that ignores it, at its report: %s, %d records; want exit status 2 and 1\n%s",
+			ran.ended,
+			len(got.records()),
+			ran.output,
 		)
 	}
 }

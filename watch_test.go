@@ -578,3 +578,24 @@ func TestAReportTheEndpointDoesNotTake(t *testing.T) {
 		}
 	}
 }
+
+// TestAReportTheEndpointRejectsIsNotDelivered: an endpoint that takes the
+// request and says it rejected the record in it has not taken the report,
+// which is said on standard error with the endpoint's reason, and not sent
+// again.
+func TestAReportTheEndpointRejectsIsNotDelivered(t *testing.T) {
+	t.Parallel()
+
+	const reason = "no crash is taken here"
+
+	back := receive(t)
+	back.setReply(logsPath, rejecting(t, 1, reason))
+
+	ran := watchedProgram(t, "faults", back.URL)
+
+	if ran.status != 2 || !strings.Contains(ran.output, "the report of this crash was not delivered") ||
+		!strings.Contains(ran.output, reason) || len(back.records()) != 1 {
+		t.Errorf("a report the endpoint rejects: status %d, %d records received\n%s",
+			ran.status, len(back.records()), ran.output)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -50,6 +51,15 @@ type receiver struct {
 	// before, when set, is called for each request before its body is read.
 	// Set before the first request.
 	before func(*http.Request)
+	// reply, by the path of a request, is the body of the answer to it: an
+	// empty one when there is none and the request is taken, the stand-in's
+	// own words when it is not. replyType is its Content-Type, OTLP's own
+	// when empty and the request is taken.
+	reply     map[string][]byte
+	replyType string
+	// replyShort, when set, has a reply to a request that is taken say it is
+	// that many bytes longer than it is: one cut on its way.
+	replyShort int
 	// asked is how many requests came, taken or not.
 	asked int
 	// onLogs, when set, is called for each request of logs before it is
@@ -86,6 +96,7 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 		got.mu.Lock()
 		got.asked++
 		hold, answer, onLogs := got.hold, got.answer, got.onLogs
+		reply, kind := got.reply[r.URL.Path], got.replyType
 
 		if r.URL.Path == "/v1/logs" && got.logsAnswer != 0 {
 			answer = got.logsAnswer
@@ -105,7 +116,7 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 		}
 
 		if answer != 0 {
-			http.Error(w, "the stand-in refuses", answer)
+			refuse(w, answer, reply, kind)
 
 			return
 		}
@@ -137,10 +148,37 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 		default:
 			got.sayf("a request for %s", r.URL.Path)
 		}
+
+		if kind == "" {
+			kind = "application/x-protobuf"
+		}
+
+		w.Header().Set("Content-Type", kind)
+
+		if got.replyShort > 0 && len(reply) > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(reply)+got.replyShort))
+		}
+
+		_, _ = w.Write(reply)
 	}))
 	tb.Cleanup(got.Close)
 
 	return got
+}
+
+// refuse answers a request the stand-in does not take: with reply under the
+// Content-Type kind when there is one, and in its own words when not.
+func refuse(w http.ResponseWriter, status int, reply []byte, kind string) {
+	if reply == nil {
+		http.Error(w, "the stand-in refuses", status)
+
+		return
+	}
+
+	w.Header().Set("Content-Type", kind)
+	w.WriteHeader(status)
+
+	_, _ = w.Write(reply)
 }
 
 // say has the stand-in complain of what it was sent. It takes no lock: the
@@ -615,6 +653,19 @@ func (r *receiver) setAnswer(status int) {
 	r.answer = status
 }
 
+// setReply makes body the answer to every request for path that is taken;
+// nil is an empty answer again.
+func (r *receiver) setReply(path string, body []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.reply == nil {
+		r.reply = map[string][]byte{}
+	}
+
+	r.reply[path] = body
+}
+
 // TestWhatTheEndpointCannotTakeForNowWaits: records logged while the
 // endpoint answers 503 are kept, in order, and arrive once it takes them
 // again; past the queue's bound the oldest are dropped and counted.
@@ -935,6 +986,40 @@ func (s *station) next(t *testing.T, send func(*telemetry.Exporter)) *logs.LogRe
 			t.Fatal("the record never reached the stand-in")
 		}
 	}
+}
+
+// answered has the stand-in answer one request of logs with answer, and
+// returns what the exporter and the stand-in had to say of that exchange. A
+// second record follows the first, in a request of its own that is answered
+// with nothing: the exporter sends it once it is done with the first answer.
+func (s *station) answered(t *testing.T, answer []byte) []string {
+	t.Helper()
+
+	const logsPath = "/v1/logs"
+
+	logger := slog.New(s.exporter.Handler(nil))
+
+	s.got.forget()
+
+	for sent, reply := range [][]byte{answer, nil} {
+		s.got.setReply(logsPath, reply)
+		logger.Info("a record to answer")
+
+		for deadline := time.Now().Add(patient); len(s.got.records()) <= sent; time.Sleep(100 * time.Microsecond) {
+			if time.Now().After(deadline) {
+				s.told(t)
+				t.Fatal("the record never reached the stand-in")
+			}
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	troubles := s.troubles
+	s.troubles = nil
+
+	return troubles
 }
 
 // forget empties the stand-in of what it has received.

@@ -3,13 +3,16 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +33,9 @@ const (
 	exportTimeout = 30 * time.Second
 
 	scopeName = "github.com/forkcloser/go-telemetry"
+
+	// protobuf is the Content-Type of a request, and of the answer to it.
+	protobuf = "application/x-protobuf"
 )
 
 // The fields of OTLP's envelopes: the export requests, ResourceLogs and
@@ -98,7 +104,8 @@ type Config struct {
 // take for now, because it is out of reach or answers 429, 502, 503 or 504,
 // wait in a queue in memory and are sent again at the next interval; when
 // the queue is full its oldest records are dropped and counted. A batch the
-// endpoint refuses outright is dropped.
+// endpoint refuses outright is dropped, and so are the records the endpoint
+// says it rejected of a batch it took.
 type Exporter struct {
 	// Nil for an exporter with no endpoint, which does nothing.
 	sender *sender
@@ -189,10 +196,10 @@ func New(config Config) *Exporter {
 	made.droppedRecords = exporter.Counter(
 		"telemetry.log.dropped",
 		"{record}",
-		"Log records dropped before they were sent: the queue was full, the record too large, the endpoint refused them, or the exporter stopped with the endpoint out of reach.",
+		"Log records dropped: the queue was full, the record too large, the endpoint refused or rejected them, or the exporter stopped with the endpoint out of reach.",
 	).With()
 	made.failedExports = exporter.Counter("telemetry.export.failed", "{request}",
-		"Export requests the endpoint did not take.").With()
+		"Export requests the endpoint did not take, in whole or in part.").With()
 
 	go made.run()
 
@@ -431,7 +438,8 @@ func (s *sender) putBack(batch [][]byte) {
 // request, until none of them is left or the endpoint cannot take one for
 // now: that batch goes back to the queue and waits for the next round. A
 // batch the endpoint refuses outright is dropped: sending it again would be
-// refused again.
+// refused again. So are the records of a batch the endpoint took and says it
+// rejected some of, as many as it says.
 //
 // What is logged while a round is at it waits for the next: a round that
 // went on for as long as records came would never end under a program that
@@ -468,7 +476,15 @@ func (s *sender) sendLogs() {
 			return
 		}
 
-		s.droppedRecords.Add(uint64(len(batch)))
+		// All of it; or of a request the endpoint took, as many as it says
+		// it rejected.
+		lost := int64(len(batch))
+
+		if some, took := errors.AsType[*partly](err); took {
+			lost = min(lost, some.lost)
+		}
+
+		s.droppedRecords.Add(uint64(lost)) // #nosec G115 -- between zero and the batch
 	}
 }
 
@@ -529,10 +545,134 @@ func (s *sender) failed(err error) {
 	}
 }
 
+// The fields of what an OTLP endpoint answers. To a request it took, the same
+// for logs and for metrics: a response that holds a partial success, which
+// holds how many items were rejected and why. To a request it did not take:
+// a Status, which holds a message.
+const (
+	responsePartialSuccess = 1
+
+	partialRejected = 1
+	partialMessage  = 2
+
+	statusMessage = 2
+)
+
+// answerBytes bounds what is read of an endpoint's answer: OTLP has a client
+// bound it, at this size unless it has a reason for another, and take a
+// longer answer for a request that failed and is not to be sent again.
+const answerBytes = 4 << 20
+
+// partly is the error of a request the endpoint took, with a 2xx, and may not
+// have kept whole: it says it rejected some of the request's items, which
+// OTLP calls a partial success, or what it says could not be read. It is an
+// [ErrExport].
+type partly struct {
+	address string
+	// lost is how many items the endpoint says it rejected, and none when
+	// what it says was not read: nobody knows then.
+	lost int64
+	why  string
+}
+
+func (p *partly) Error() string { return fmt.Sprintf("%v: %s %s", ErrExport, p.address, p.why) }
+
+func (*partly) Unwrap() error { return ErrExport }
+
+// shown is what an endpoint said, as an error ends with it: its start, after
+// a colon, and nothing when it said nothing.
+func shown(said string) string {
+	const most = 512
+
+	said, _ = head(strings.TrimSpace(said), most)
+
+	// A start cut at the end of a line ends with that line's end.
+	if said = strings.TrimSpace(said); said == "" {
+		return ""
+	}
+
+	return ": " + said
+}
+
+// inProtobuf reports whether an answer says it is written as OTLP's are.
+func inProtobuf(resp *http.Response) bool {
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+
+	return err == nil && media == protobuf
+}
+
+// taken is what is wrong with a request the endpoint took, from its answer:
+// nothing, or a partly. An answer that is not under OTLP's Content-Type says
+// nothing. Neither does one that rejects nothing and has something to say
+// all the same, which is how an endpoint warns of a request it took whole.
+func taken(address string, resp *http.Response, answer []byte) error {
+	if !inProtobuf(resp) {
+		return nil
+	}
+
+	var (
+		// A message written in several parts is the parts one after the other.
+		partial []byte
+		count   int64
+		said    string
+	)
+
+	whole := read(answer, func(found field) {
+		if found.number == responsePartialSuccess && found.wire == wireBytes {
+			partial = append(partial, found.held...)
+		}
+	})
+
+	whole = whole && read(partial, func(found field) {
+		switch {
+		case found.number == partialRejected && found.wire == wireVarint:
+			count = int64(found.value) // #nosec G115 -- an int64 on the wire, negative as it was written
+		case found.number == partialMessage && found.wire == wireBytes:
+			said = string(found.held)
+		}
+	})
+
+	switch {
+	case !whole:
+		return &partly{address: address, why: "took the request, and its answer is not read: it is not well formed"}
+	case count <= 0:
+		return nil
+	}
+
+	return &partly{
+		address: address,
+		lost:    count,
+		why:     fmt.Sprintf("rejected %d of the items it was sent%s", count, shown(said)),
+	}
+}
+
+// reason is what an endpoint says of a request it did not take, as an error
+// ends with it: the message of its Status, or the start of an answer that is
+// something else, the page of a proxy before it for one.
+func reason(resp *http.Response, answer []byte) string {
+	if !inProtobuf(resp) {
+		return shown(string(answer))
+	}
+
+	said := ""
+
+	// Well formed to its end or not: the message comes first, and is not
+	// lost to what follows it.
+	read(answer, func(found field) {
+		if found.number == statusMessage && found.wire == wireBytes {
+			said = string(found.held)
+		}
+	})
+
+	return shown(said)
+}
+
 // post sends one request. Anything but a 2xx is an error, and later says
 // whether the same request may be taken another time: the endpoint was not
 // reached, or answered 429, 502, 503 or 504, the statuses OTLP names as worth
-// sending again.
+// sending again. A 2xx whose answer says the endpoint rejected some of the
+// request, or cannot be read, is an error as well, a partly, and never one
+// to send again; nor is any answer longer than is read.
 func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
 	defer cancel()
@@ -544,7 +684,7 @@ func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, 
 
 	maps.Copy(req.Header, s.headers)
 
-	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Content-Type", protobuf)
 
 	resp, err := along.client.Do(req)
 	if err != nil {
@@ -553,16 +693,36 @@ func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, 
 
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		return false, nil
-	}
-
-	const shown = 512
-
-	said, _ := io.ReadAll(io.LimitReader(resp.Body, shown))
 	// Without what the address may hold of a password, as the standard
 	// library's own errors name it.
-	err = fmt.Errorf("%w: %s answered %s: %s", ErrExport, req.URL.Redacted(), resp.Status, bytes.TrimSpace(said))
+	address := req.URL.Redacted()
+	took := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
+
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, answerBytes+1))
+
+	switch {
+	case len(answer) > answerBytes:
+		why := fmt.Sprintf(
+			"answered %s with more than %d MiB, which is not read",
+			resp.Status,
+			answerBytes>>20,
+		)
+
+		if took {
+			return false, &partly{address: address, why: why}
+		}
+
+		return false, fmt.Errorf("%w: %s %s", ErrExport, address, why)
+	case took && err != nil:
+		return false, &partly{
+			address: address,
+			why:     fmt.Sprintf("took the request, and its answer is not read: %v", err),
+		}
+	case took:
+		return false, taken(address, resp, answer)
+	}
+
+	err = fmt.Errorf("%w: %s answered %s%s", ErrExport, address, resp.Status, reason(resp, answer))
 
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

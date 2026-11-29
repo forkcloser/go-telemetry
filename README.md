@@ -50,6 +50,16 @@ What an exporter promises:
   when it is back is the latest.
 - **A batch refused outright is dropped.** Any other status than those four
   would be the same the next time.
+- **Records the endpoint rejects are dropped too.** An endpoint may take a
+  request and answer that it rejected some of it, which OTLP calls a partial
+  success: as many log records as it says are counted as dropped, `OnError`
+  is told what it says of them, and nothing is sent again.
+- **An answer is read up to 4 MiB.** A longer one, to a request the endpoint
+  took or not, makes the request a failure that is not sent again, as OTLP
+  has it. So does the answer to a request it took that is not well formed:
+  what it rejected nobody knows, and nothing is counted as dropped.
+- **A warning is not told.** An endpoint may take a request whole and have
+  something to say all the same. `OnError` is of failures, and hears none.
 - **What is dropped is seen.** `telemetry.log.dropped` and
   `telemetry.export.failed` are sent as metrics with the rest, and `Shutdown`
   returns how many records were still waiting when the program stopped.
@@ -208,5 +218,4 @@ library sent.
 
 - gzip on the requests.
 - Runtime metrics (goroutines, memory, garbage collection).
-- OTLP's partial-success answers: a 2xx is taken as "all of it".
 - Traces.

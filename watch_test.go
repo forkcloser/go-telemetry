@@ -459,6 +459,13 @@ func TestTheSameFaultHasTheSameFingerprint(t *testing.T) {
 	}
 }
 
+// ofCoverage is what a test binary built for coverage says on its standard
+// error when it cannot write its data as it exits, which is not the program's
+// to have said. On Windows it sometimes cannot: every process of this binary
+// writes the same file by renaming one onto it, and a rename onto a file that
+// another process has open is refused.
+var ofCoverage = regexp.MustCompile(`error: coverage (meta-data|counter data) emit failed: [^\n]*\n`)
+
 // TestALongStackIsCutAtItsEnd: a record carries the first 64 KiB of what the
 // runtime printed, which holds the reason and the goroutine that crashed,
 // and says how much it left out.
@@ -473,7 +480,9 @@ func TestALongStackIsCutAtItsEnd(t *testing.T) {
 	stack := text(attrs["exception.stacktrace"])
 	cut := whole(attrs["crash.stacktrace.cut"])
 
-	_, printed, found := strings.Cut(strings.ReplaceAll(ran.output, "\r\n", "\n"), "panic: with many goroutines")
+	output := ofCoverage.ReplaceAllString(strings.ReplaceAll(ran.output, "\r\n", "\n"), "")
+
+	_, printed, found := strings.Cut(output, "panic: with many goroutines")
 	if !found {
 		t.Fatalf("the program did not panic:\n%s", ran.output)
 	}

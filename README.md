@@ -70,6 +70,28 @@ What an exporter promises:
 - **Metrics do not wait for the logs,** nor the logs for them: each is sent
   every interval on a connection of its own, whatever the endpoint takes to
   read or to answer the other.
+- **The Go runtime's metrics are sent with the program's,** unless
+  `Config.NoRuntimeMetrics` is set: under the names, the units and the kinds
+  [OpenTelemetry's conventions](https://opentelemetry.io/docs/specs/semconv/runtime/go-metrics/)
+  give them, read from `runtime/metrics` at each send.
+
+  | Metric | Unit | Is |
+  |---|---|---|
+  | `go.goroutine.count` | `{goroutine}` | The goroutines there are |
+  | `go.memory.used` | `By` | What the runtime has of the system and has not given back, by `go.memory.type`: `stack`, `other` |
+  | `go.memory.limit` | `By` | The memory limit, when one is set |
+  | `go.memory.gc.goal` | `By` | The heap the collector aims at |
+  | `go.memory.allocated` | `By` | The bytes allocated since the program started |
+  | `go.memory.allocations` | `{allocation}` | The allocations since the program started |
+  | `go.memory.gc.cycles` | `{gc_cycle}` | The collections done |
+  | `go.processor.limit` | `{thread}` | GOMAXPROCS |
+  | `go.config.gogc` | `%` | GOGC, and -1 when it is off |
+
+  A name the program has an instrument of is the program's, and the runtime's
+  metric of that name is left out. The three that only grow are counted from
+  the program's start and sent as sums since the exporter's. The conventions' histograms, of the scheduler's
+  latency and of the collector's pauses, and the processor time by state are
+  not sent.
 
 Every request goes through [go-xhttp](https://github.com/forkcloser/go-xhttp),
 and through nothing else: the exporter makes clients of its own, one for the
@@ -205,6 +227,7 @@ names.
 | `value.go` | slog values and attributes as OTLP's `AnyValue` and `KeyValue` |
 | `handler.go` | The `slog.Handler`: message as body, level as severity, a group as a map |
 | `metrics.go` | Counter, gauge, histogram; cumulative; 2000 series an instrument at most |
+| `runtime.go` | The Go runtime's own metrics, read from `runtime/metrics` at each send |
 | `exporter.go` | Configuration, the bounded queue, batches, the request |
 | `crash.go` | The crash record, the fingerprint, `Recovered` |
 | `watch.go` | `Watch`, the watcher beside a program, the delivery |
@@ -220,5 +243,4 @@ library sent.
 
 ## What is not built
 
-- Runtime metrics (goroutines, memory, garbage collection).
 - Traces.

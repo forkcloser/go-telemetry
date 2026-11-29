@@ -100,6 +100,14 @@ type Config struct {
 	// report of a crash, which is how long it goes on after the program when
 	// the endpoint is out of reach; zero is DefaultCrashDelivery.
 	CrashDelivery time.Duration
+	// NoRuntimeMetrics leaves out the Go runtime's own metrics, which an
+	// exporter sends with the program's unless it is set: the goroutines,
+	// the memory used, allocated and aimed at, the collections done, and how
+	// the runtime is set, under the names OpenTelemetry's conventions give
+	// them, go.goroutine.count and go.memory.used among them. A name the
+	// program has an instrument of is the program's: the runtime's metric of
+	// that name is left out, set or not.
+	NoRuntimeMetrics bool
 }
 
 // Exporter sends an application's log records and metrics to an OTLP/HTTP
@@ -109,6 +117,9 @@ type Config struct {
 // the queue is full its oldest records are dropped and counted. A batch the
 // endpoint refuses outright is dropped, and so are the records the endpoint
 // says it rejected of a batch it took.
+//
+// With the application's metrics it sends the Go runtime's own, unless its
+// Config says not to ([Config.NoRuntimeMetrics]).
 type Exporter struct {
 	// Nil for an exporter with no endpoint, which does nothing.
 	sender *sender
@@ -154,6 +165,10 @@ type sender struct {
 	// What the exporter has to say about itself, sent as metrics.
 	droppedRecords *Counter
 	failedExports  *Counter
+
+	// What the Go runtime has to say about itself, sent with them; nil when
+	// the Config leaves it out.
+	runtime *runtimeReader
 }
 
 // New returns an exporter under config, and starts it. Shutdown stops it.
@@ -203,6 +218,10 @@ func New(config Config) *Exporter {
 	).With()
 	made.failedExports = exporter.Counter("telemetry.export.failed", "{request}",
 		"Export requests the endpoint did not take, in whole or in part.").With()
+
+	if !config.NoRuntimeMetrics {
+		made.runtime = newRuntimeReader()
+	}
 
 	go made.run()
 
@@ -491,7 +510,8 @@ func (s *sender) sendLogs() {
 	}
 }
 
-// sendMetrics sends every instrument's series as they stand.
+// sendMetrics sends every instrument's series as they stand, and the Go
+// runtime's metrics unless the Config left them out.
 func (s *sender) sendMetrics() {
 	s.mu.Lock()
 	instruments := append([]instrument(nil), s.instruments...)
@@ -507,6 +527,12 @@ func (s *sender) sendMetrics() {
 		}
 	}
 
+	if s.runtime != nil {
+		for _, metric := range s.runtime.read(s.started, now, s.named) {
+			metrics.nested(scopeEnvelopeItems, metric)
+		}
+	}
+
 	if len(metrics) == 0 {
 		return
 	}
@@ -515,6 +541,16 @@ func (s *sender) sendMetrics() {
 	if _, err := s.post(context.Background(), s.metrics, envelope(s.resource, metrics)); err != nil {
 		s.failed(err)
 	}
+}
+
+// named reports whether the program has an instrument of that name.
+func (s *sender) named(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, has := s.byName[name]
+
+	return has
 }
 
 // envelope wraps the items of one scope, log records or metrics already

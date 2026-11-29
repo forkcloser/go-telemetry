@@ -101,14 +101,38 @@ func (f *family[S]) each(point func(attrs string, series *S)) {
 }
 
 // header starts the family's Metric message.
-func (f *family[S]) header() message {
+func (f *family[S]) header() message { return header(f.name, f.description, f.unit) }
+
+// header starts a Metric message: what it is called, what it is, and what it
+// is counted in.
+func header(name, description, unit string) message {
 	written := message{}
 
-	written.text(metricName, f.name)
-	written.text(metricDescription, f.description)
-	written.text(metricUnit, f.unit)
+	written.text(metricName, name)
+	written.text(metricDescription, description)
+	written.text(metricUnit, unit)
 
 	return written
+}
+
+// summed ends a Metric that is a sum since the exporter started, with its
+// data points, each already written under its field; nil when there is none.
+// One that only grows is what OpenTelemetry calls a Counter, and one that
+// goes up and down an UpDownCounter.
+func summed(metric, points message, grows bool) []byte {
+	if len(points) == 0 {
+		return nil
+	}
+
+	points.uint(temporality, cumulative)
+
+	if grows {
+		points.uint(sumIsMonotonic, 1)
+	}
+
+	metric.nested(metricSum, points)
+
+	return metric
 }
 
 // attributes writes a series' attributes under field, sorted by key so that
@@ -200,17 +224,7 @@ func (c counterFamily) metric(started, now time.Time) []byte {
 		sum.nested(dataPoints, written)
 	})
 
-	if len(sum) == 0 {
-		return nil
-	}
-
-	sum.uint(temporality, cumulative)
-	sum.uint(sumIsMonotonic, 1)
-
-	metric := c.header()
-	metric.nested(metricSum, sum)
-
-	return metric
+	return summed(c.header(), sum, true)
 }
 
 // Counter counts what only grows: requests served, bytes sent, errors met.

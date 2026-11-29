@@ -55,10 +55,14 @@ What an exporter promises:
   returns how many records were still waiting when the program stopped.
 - **A request is small:** 512 records at most, and 4 MiB of them.
 - **Metrics lose nothing to a failed request:** the sums are cumulative.
+- **Metrics do not wait for the logs,** nor the logs for them: each is sent
+  every interval on a connection of its own, whatever the endpoint takes to
+  read or to answer the other.
 
 Every request goes through [go-xhttp](https://github.com/forkcloser/go-xhttp),
-and through nothing else: the exporter makes a client of its own under
-`Config.Transport`, which is go-xhttp's configuration. Its zero value is
+and through nothing else: the exporter makes clients of its own, one for the
+logs and one for the metrics, under `Config.Transport`, which is go-xhttp's
+configuration. Its zero value is
 https with a post-quantum hybrid key exchange only, and an endpoint that needs
 less is one the program says so of:
 

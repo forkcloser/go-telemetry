@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -377,34 +379,173 @@ func TestAValueWhoseMethodPanicsIsWrittenAsSlogWritesIt(t *testing.T) {
 	}
 }
 
-// TestARoundOfLogsEndsWhateverIsLoggedMeanwhile: with a record logged
-// during every request of logs, the metrics are still sent: a round sends
-// what was waiting when it began, and the rest waits for the next.
-func TestARoundOfLogsEndsWhateverIsLoggedMeanwhile(t *testing.T) {
+// TestARoundOfLogsSendsWhatWasWaitingWhenItBegan: a record logged during a
+// request of logs is not sent in the round that request is of, which would
+// send a record a request for as long as one is logged during each. It waits
+// for the next round.
+func TestARoundOfLogsSendsWhatWasWaitingWhenItBegan(t *testing.T) {
 	t.Parallel()
 
 	got := receive(t)
-	exporter := telemetry.New(got.config())
+
+	config := got.config()
+	// No round but the one a full batch begins, and the last.
+	config.Interval = time.Hour
+
+	exporter := telemetry.New(config)
 	logger := slog.New(exporter.Handler(nil))
 
+	var requests atomic.Int32
+
 	got.mu.Lock()
-	got.onLogs = func() { logger.Info("logged while a request is out") }
+	got.onLogs = func() {
+		requests.Add(1)
+		logger.Info("logged while a request is out")
+	}
 	got.mu.Unlock()
 
-	exporter.Counter("requests", "", "").Add(1)
-	logger.Info("the first")
+	const batch = 512
 
-	for deadline := time.Now().Add(patient); len(got.lastMetrics()) == 0; time.Sleep(time.Millisecond) {
+	for range batch {
+		logger.Info("one of a full batch")
+	}
+
+	for deadline := time.Now().Add(patient); requests.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("no metrics were sent while a record was logged during every request of logs")
+			t.Fatal("a full batch was not sent")
 		}
 	}
 
-	got.mu.Lock()
-	got.onLogs = nil
-	got.mu.Unlock()
+	// Long enough for a round that went on to make many more requests.
+	time.Sleep(100 * time.Millisecond)
+
+	if made := requests.Load(); made != 1 {
+		t.Errorf("%d requests of logs in the round of one batch, want 1", made)
+	}
 
 	shutdown(t, exporter)
+
+	// The record logged during the first request, in the last round; the
+	// one logged during that, after the exporter stopped, goes nowhere.
+	if made, received := requests.Load(), len(got.records()); made != 2 || received != batch+1 {
+		t.Errorf("%d requests of logs and %d records in all, want 2 and %d", made, received, batch+1)
+	}
+}
+
+// TestTheMetricsDoNotWaitForTheLogs: while the endpoint keeps a request of
+// logs waiting, the metrics go on being sent.
+func TestTheMetricsDoNotWaitForTheLogs(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+
+	arrived, kept := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(kept) })
+
+	defer release()
+
+	got.mu.Lock()
+	got.onLogs = sync.OnceFunc(func() {
+		close(arrived)
+		<-kept
+	})
+	got.mu.Unlock()
+
+	exporter := telemetry.New(got.config())
+
+	exporter.Counter("requests", "", "").Add(1)
+	slog.New(exporter.Handler(nil)).Info("kept waiting")
+
+	select {
+	case <-arrived:
+	case <-time.After(patient):
+		t.Fatal("the request of logs never came")
+	}
+
+	const more = 3
+
+	before := got.metricsRequests()
+
+	for deadline := time.Now().Add(patient); got.metricsRequests() < before+more; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests of metrics came while a request of logs was kept waiting, want %d",
+				got.metricsRequests()-before, more)
+		}
+	}
+
+	release()
+	shutdown(t, exporter)
+}
+
+// TestTheLastMetricsCountWhatTheLastLogsDropped: a batch the endpoint
+// refuses as the exporter stops is counted in the metrics it stops with.
+func TestTheLastMetricsCountWhatTheLastLogsDropped(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+
+	got.mu.Lock()
+	got.logsAnswer = http.StatusBadRequest
+	// Long enough for metrics that did not wait for the logs to be sent
+	// before the batch is refused.
+	got.onLogs = func() { time.Sleep(100 * time.Millisecond) }
+	got.mu.Unlock()
+
+	exporter := telemetry.New(got.config())
+
+	slog.New(exporter.Handler(nil)).Info("refused as the exporter stops")
+	shutdown(t, exporter)
+
+	if dropped := got.dropped(); dropped != 1 {
+		t.Errorf("the last metrics count %d records dropped, want the 1 refused", dropped)
+	}
+}
+
+// TestOnErrorIsToldOfOneFailureAtATime: the logs and the metrics fail apart,
+// and a program's OnError is never in two of its calls at once.
+func TestOnErrorIsToldOfOneFailureAtATime(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+	got.setAnswer(http.StatusBadRequest)
+
+	var (
+		inside, told atomic.Int32
+		together     atomic.Bool
+	)
+
+	config := got.config()
+	config.OnError = func(error) {
+		if inside.Add(1) > 1 {
+			together.Store(true)
+		}
+
+		// Long enough for the other's failure to come meanwhile.
+		time.Sleep(5 * time.Millisecond)
+		inside.Add(-1)
+		told.Add(1)
+	}
+
+	exporter := telemetry.New(config)
+	logger := slog.New(exporter.Handler(nil))
+
+	exporter.Counter("requests", "", "").Add(1)
+
+	const failures = 20
+
+	for deadline := time.Now().Add(patient); told.Load() < failures; time.Sleep(time.Millisecond) {
+		logger.Info("refused")
+
+		if time.Now().After(deadline) {
+			t.Fatalf("OnError was told %d failures, want %d", told.Load(), failures)
+		}
+	}
+
+	shutdown(t, exporter)
+
+	if together.Load() {
+		t.Error("OnError was called for a failure while it was at another")
+	}
 }
 
 // TestAnErrorDoesNotTellTheEndpointsPassword: what an endpoint's address
@@ -437,11 +578,85 @@ func TestAnErrorDoesNotTellTheEndpointsPassword(t *testing.T) {
 	}
 }
 
-// secured is the stand-in over https, with a certificate of its own.
+// secured is the stand-in over https, with a certificate of its own, and
+// over HTTP/2 as an https endpoint is reached.
 func secured(tb testing.TB) *receiver {
 	tb.Helper()
 
-	return stand(tb, httptest.NewTLSServer, func(what string) { tb.Error(what) })
+	return stand(tb, func(handler http.Handler) *httptest.Server {
+		server := httptest.NewUnstartedServer(handler)
+		server.EnableHTTP2 = true
+		server.StartTLS()
+
+		return server
+	}, func(what string) { tb.Error(what) })
+}
+
+// TestTheMetricsDoNotWaitForLogsTheEndpointHasNotRead: over HTTP/2 the
+// requests of one connection share a window, which a request the endpoint
+// has not read fills. The metrics go on being sent while the endpoint keeps
+// more logs unread than that window holds: they have a connection of their
+// own.
+func TestTheMetricsDoNotWaitForLogsTheEndpointHasNotRead(t *testing.T) {
+	t.Parallel()
+
+	got := secured(t)
+
+	arrived, kept := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(kept) })
+
+	defer release()
+
+	var first sync.Once
+
+	got.before = func(r *http.Request) {
+		if r.ProtoMajor != 2 {
+			got.sayf("a request over %s, want HTTP/2", r.Proto)
+		}
+
+		if r.URL.Path == "/v1/logs" {
+			first.Do(func() { close(arrived) })
+			<-kept
+		}
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(got.Certificate())
+
+	config := got.config()
+	config.Transport = xhttp.Config{Roots: roots}
+	// One request of all the records, when the exporter is told to send.
+	config.Interval = 50 * time.Millisecond
+
+	exporter := telemetry.New(config)
+	logger := slog.New(exporter.Handler(nil))
+
+	exporter.Counter("requests", "", "").Add(1)
+
+	// 3 MiB in one request: a connection's window is 1 MiB with Go's server.
+	for range 15 {
+		logger.Info("a large record", "filler", strings.Repeat("x", 200<<10))
+	}
+
+	select {
+	case <-arrived:
+	case <-time.After(patient):
+		t.Fatal("the request of logs never came")
+	}
+
+	const more = 5
+
+	before := got.metricsRequests()
+
+	for deadline := time.Now().Add(patient); got.metricsRequests() < before+more; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests of metrics came while the endpoint kept 3 MiB of logs unread, want %d",
+				got.metricsRequests()-before, more)
+		}
+	}
+
+	release()
+	shutdown(t, exporter)
 }
 
 // TestTheExporterReachesItsEndpointUnderItsTransport: the client is the

@@ -41,10 +41,15 @@ type receiver struct {
 	logs    []*logsservice.ExportLogsServiceRequest
 	metrics []*metricsservice.ExportMetricsServiceRequest
 	headers []http.Header
-	// answer, when set, is the status of every answer; hold, when set, is
-	// waited on before any.
-	answer int
-	hold   chan struct{}
+	// answer, when set, is the status of every answer, and logsAnswer of
+	// every answer to a request of logs; hold, when set, is waited on before
+	// any.
+	answer     int
+	logsAnswer int
+	hold       chan struct{}
+	// before, when set, is called for each request before its body is read.
+	// Set before the first request.
+	before func(*http.Request)
 	// asked is how many requests came, taken or not.
 	asked int
 	// onLogs, when set, is called for each request of logs before it is
@@ -69,6 +74,10 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 	got := &receiver{complain: complain}
 
 	got.Server = start(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got.before != nil {
+			got.before(r)
+		}
+
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			got.say(err.Error())
@@ -77,6 +86,10 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 		got.mu.Lock()
 		got.asked++
 		hold, answer, onLogs := got.hold, got.answer, got.onLogs
+
+		if r.URL.Path == "/v1/logs" && got.logsAnswer != 0 {
+			answer = got.logsAnswer
+		}
 		got.mu.Unlock()
 
 		if onLogs != nil && r.URL.Path == "/v1/logs" {
@@ -186,6 +199,14 @@ func (r *receiver) lastMetrics() map[string]*metrics.Metric {
 	}
 
 	return byName
+}
+
+// metricsRequests is how many requests of metrics were received.
+func (r *receiver) metricsRequests() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return len(r.metrics)
 }
 
 // plain turns an AnyValue into the Go value a test compares.

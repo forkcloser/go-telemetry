@@ -61,11 +61,12 @@ type Config struct {
 	// Headers are added to every request.
 	Headers http.Header
 	// Transport is how the endpoint is reached: the exporter makes its own
-	// go-xhttp client under it, and uses no other. Its zero value is
-	// go-xhttp's baseline, https with a post-quantum hybrid key exchange
-	// only; an endpoint that needs less, an http one among them, is one the
-	// program says so of here, and New panics on one it has not. A program hands the exporter no client of its
-	// own and shares no connection with it.
+	// go-xhttp clients under it, one for the logs and one for the metrics,
+	// and uses no other. Its zero value is go-xhttp's baseline, https with a
+	// post-quantum hybrid key exchange only; an endpoint that needs less, an
+	// http one among them, is one the program says so of here, and New
+	// panics on one it has not. A program hands the exporter no client of
+	// its own and shares no connection with it.
 	Transport xhttp.Config
 	// Service, Version and Instance are the resource's service.name,
 	// service.version and service.instance.id. With no Instance, host.name
@@ -83,8 +84,8 @@ type Config struct {
 	// dropped and counted. Zero is DefaultQueue. The queue is 16 MiB at most
 	// whatever its count.
 	Queue int
-	// OnError is told each failed export. It must not log through this
-	// exporter's own handler.
+	// OnError is told each failed export, one at a time. It must not log
+	// through this exporter's own handler.
 	OnError func(error)
 	// CrashDelivery is how long a watcher ([Watch]) may take to deliver the
 	// report of a crash, which is how long it goes on after the program when
@@ -103,16 +104,25 @@ type Exporter struct {
 	sender *sender
 }
 
+// way is where the requests of one kind go, and the client that takes them
+// there. The logs and the metrics have a client each, and so a connection
+// each: on one connection of HTTP/2 a request the endpoint is slow to read
+// fills the window the two would share, and the other waits behind it.
+type way struct {
+	address string
+	client  *http.Client
+}
+
 // sender is what an exporter with an endpoint is made of.
 type sender struct {
-	logsURL    string
-	metricsURL string
-	headers    http.Header
-	client     *http.Client
-	resource   []byte // a Resource message
-	interval   time.Duration
-	onError    func(error)
-	started    time.Time
+	logs     way
+	metrics  way
+	headers  http.Header
+	resource []byte // a Resource message
+	interval time.Duration
+	onError  func(error)
+	telling  sync.Mutex // held while onError is told
+	started  time.Time
 
 	// The log records waiting to be sent, each a LogRecord message, oldest
 	// first, and their bound.
@@ -160,19 +170,18 @@ func New(config Config) *Exporter {
 	}
 
 	made := &sender{
-		logsURL:    base.JoinPath("v1", "logs").String(),
-		metricsURL: base.JoinPath("v1", "metrics").String(),
-		headers:    config.Headers,
-		client:     client,
-		resource:   resource(config),
-		interval:   interval,
-		onError:    config.OnError,
-		started:    time.Now(),
-		queueSize:  size,
-		full:       make(chan struct{}, 1),
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
-		byName:     map[string]instrument{},
+		logs:      way{address: base.JoinPath("v1", "logs").String(), client: client},
+		metrics:   way{address: base.JoinPath("v1", "metrics").String(), client: xhttp.NewClient(config.Transport)},
+		headers:   config.Headers,
+		resource:  resource(config),
+		interval:  interval,
+		onError:   config.OnError,
+		started:   time.Now(),
+		queueSize: size,
+		full:      make(chan struct{}, 1),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+		byName:    map[string]instrument{},
 	}
 
 	exporter := &Exporter{sender: made}
@@ -283,27 +292,55 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// run sends at every interval and whenever a batch of records is waiting,
-// until told to stop, and once more then.
+// run sends the logs and the metrics, each on a schedule and a connection
+// of its own, until told to stop, and once more then. Neither waits for the
+// other: a request of logs the endpoint is slow to read or to answer, or a
+// round of several, holds no metrics back.
 func (s *sender) run() {
 	defer close(s.done)
+
+	logs := make(chan struct{})
+
+	go func() {
+		defer close(logs)
+
+		s.runLogs()
+	}()
 
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.full:
-			s.sendLogs()
 		case <-ticker.C:
-			s.sendLogs()
 			s.sendMetrics()
 		case <-s.stop:
-			s.sendLogs()
+			// The last metrics count what the last logs dropped.
+			<-logs
 			s.sendMetrics()
 
 			return
 		}
+	}
+}
+
+// runLogs sends the logs at every interval and whenever a batch of records
+// is waiting, until told to stop, and once more then.
+func (s *sender) runLogs() {
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.full:
+		case <-ticker.C:
+		case <-s.stop:
+			s.sendLogs()
+
+			return
+		}
+
+		s.sendLogs()
 	}
 }
 
@@ -398,7 +435,7 @@ func (s *sender) putBack(batch [][]byte) {
 //
 // What is logged while a round is at it waits for the next: a round that
 // went on for as long as records came would never end under a program that
-// logs steadily, and the metrics wait behind it.
+// logs steadily, and would send a record a request.
 func (s *sender) sendLogs() {
 	s.queueMu.Lock()
 	waiting := len(s.queue)
@@ -418,7 +455,7 @@ func (s *sender) sendLogs() {
 			records.nested(scopeEnvelopeItems, record)
 		}
 
-		later, err := s.post(context.Background(), s.logsURL, envelope(s.resource, records))
+		later, err := s.post(context.Background(), s.logs, envelope(s.resource, records))
 		if err == nil {
 			continue
 		}
@@ -456,7 +493,7 @@ func (s *sender) sendMetrics() {
 	}
 
 	// A failed request loses nothing: the next one carries every sum again.
-	if _, err := s.post(context.Background(), s.metricsURL, envelope(s.resource, metrics)); err != nil {
+	if _, err := s.post(context.Background(), s.metrics, envelope(s.resource, metrics)); err != nil {
 		s.failed(err)
 	}
 }
@@ -483,6 +520,11 @@ func (s *sender) failed(err error) {
 	s.failedExports.Add(1)
 
 	if s.onError != nil {
+		// The logs and the metrics fail apart, and a program's OnError is
+		// told of one at a time.
+		s.telling.Lock()
+		defer s.telling.Unlock()
+
 		s.onError(err)
 	}
 }
@@ -491,11 +533,11 @@ func (s *sender) failed(err error) {
 // whether the same request may be taken another time: the endpoint was not
 // reached, or answered 429, 502, 503 or 504, the statuses OTLP names as worth
 // sending again.
-func (s *sender) post(ctx context.Context, address string, body []byte) (later bool, err error) {
+func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, along.address, bytes.NewReader(body))
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrExport, err)
 	}
@@ -504,7 +546,7 @@ func (s *sender) post(ctx context.Context, address string, body []byte) (later b
 
 	req.Header.Set("Content-Type", "application/x-protobuf")
 
-	resp, err := s.client.Do(req)
+	resp, err := along.client.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("%w: %w", ErrExport, err)
 	}

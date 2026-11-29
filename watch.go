@@ -206,9 +206,8 @@ func deliver(ctx context.Context, config Config, record []byte) error {
 	defer cancel()
 
 	sending := &sender{
-		logsURL:  base.JoinPath("v1", "logs").String(),
+		logs:     way{address: base.JoinPath("v1", "logs").String(), client: client},
 		headers:  config.Headers,
-		client:   client,
 		resource: resource(config),
 	}
 
@@ -221,7 +220,7 @@ func deliver(ctx context.Context, config Config, record []byte) error {
 	const first, longest = time.Second, 8 * time.Second
 
 	for wait := first; ; wait = min(2*wait, longest) {
-		later, err := sending.post(ctx, sending.logsURL, body)
+		later, err := sending.post(ctx, sending.logs, body)
 		if err == nil || !later {
 			return err
 		}

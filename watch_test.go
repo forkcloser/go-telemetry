@@ -96,8 +96,8 @@ func program(way string) int {
 		_ = exporter.Shutdown(context.Background())
 
 		return 1
-	case "writes a map from two goroutines":
-		racing()
+	case "unlocks a mutex that is not locked":
+		unlocking()
 	case "panics with many goroutines":
 		debug.SetTraceback("all")
 
@@ -146,18 +146,13 @@ func guarded(exporter *telemetry.Exporter) {
 	_ = fault(3)
 }
 
-func racing() {
-	shared := map[int]int{}
+// unlocking ends in a fatal error of the runtime's, and in no other way: a
+// program that races, on a map for one, ends in the runtime's fatal error
+// when the runtime sees the race, and in a fault when it does not.
+func unlocking() {
+	var free sync.Mutex
 
-	for range 8 {
-		go func() {
-			for at := 0; ; at++ {
-				shared[at%16] = at
-			}
-		}()
-	}
-
-	time.Sleep(patient)
+	free.Unlock()
 }
 
 // said is what a run printed so far, read while it is still printing.
@@ -363,9 +358,9 @@ func TestACrashIsReported(t *testing.T) {
 			kind: "panic", message: "runtime error: invalid memory address or nil pointer dereference",
 			in: "telemetry_test.fault",
 		},
-		"writes a map from two goroutines": {
+		"unlocks a mutex that is not locked": {
 			// The runtime's reason is on standard error alone.
-			kind: "fatal error", message: "in internal/runtime/maps.fatal", in: "telemetry_test.racing.func1",
+			kind: "fatal error", message: "in internal/sync.fatal", in: "telemetry_test.unlocking",
 		},
 	} {
 		got := receive(t)

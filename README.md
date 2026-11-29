@@ -171,7 +171,12 @@ names.
   output, so the report has the stack and where it happened, and the reason
   is on standard error alone.
 - **The last logs before a crash are lost:** what the program's exporter had
-  queued dies with it, up to one interval of records.
+  queued dies with it, up to one interval of records. No exporter inside a
+  program can save them: at a fatal error nothing of the program runs, at a
+  panic only what the panicking goroutine deferred, and a request begun at
+  the last line loses to the crash. A program that
+  cannot lose its last lines also writes them to its standard error
+  (`slog.NewMultiHandler`), for whatever runs it to keep.
 - **`Watch` runs `main` twice up to its call.** What the program does before
   it, it does in both processes: call it first.
 - **Windows containers** are not handled as Linux ones are.

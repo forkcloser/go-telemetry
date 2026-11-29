@@ -96,8 +96,8 @@ func program(way string) int {
 		_ = exporter.Shutdown(context.Background())
 
 		return 1
-	case "writes a map from two goroutines":
-		racing()
+	case "unlocks a mutex that is not locked":
+		unlocking()
 	case "panics with many goroutines":
 		debug.SetTraceback("all")
 
@@ -146,18 +146,13 @@ func guarded(exporter *telemetry.Exporter) {
 	_ = fault(3)
 }
 
-func racing() {
-	shared := map[int]int{}
+// unlocking ends in a fatal error of the runtime's, and in no other way: a
+// program that races, on a map for one, ends in the runtime's fatal error
+// when the runtime sees the race, and in a fault when it does not.
+func unlocking() {
+	var free sync.Mutex
 
-	for range 8 {
-		go func() {
-			for at := 0; ; at++ {
-				shared[at%16] = at
-			}
-		}()
-	}
-
-	time.Sleep(patient)
+	free.Unlock()
 }
 
 // said is what a run printed so far, read while it is still printing.
@@ -363,9 +358,9 @@ func TestACrashIsReported(t *testing.T) {
 			kind: "panic", message: "runtime error: invalid memory address or nil pointer dereference",
 			in: "telemetry_test.fault",
 		},
-		"writes a map from two goroutines": {
+		"unlocks a mutex that is not locked": {
 			// The runtime's reason is on standard error alone.
-			kind: "fatal error", message: "in internal/runtime/maps.fatal", in: "telemetry_test.racing.func1",
+			kind: "fatal error", message: "in internal/sync.fatal", in: "telemetry_test.unlocking",
 		},
 	} {
 		got := receive(t)
@@ -464,6 +459,13 @@ func TestTheSameFaultHasTheSameFingerprint(t *testing.T) {
 	}
 }
 
+// ofCoverage is what a test binary built for coverage says on its standard
+// error when it cannot write its data as it exits, which is not the program's
+// to have said. On Windows it sometimes cannot: every process of this binary
+// writes the same file by renaming one onto it, and a rename onto a file that
+// another process has open is refused.
+var ofCoverage = regexp.MustCompile(`error: coverage (meta-data|counter data) emit failed: [^\n]*\n`)
+
 // TestALongStackIsCutAtItsEnd: a record carries the first 64 KiB of what the
 // runtime printed, which holds the reason and the goroutine that crashed,
 // and says how much it left out.
@@ -478,7 +480,9 @@ func TestALongStackIsCutAtItsEnd(t *testing.T) {
 	stack := text(attrs["exception.stacktrace"])
 	cut := whole(attrs["crash.stacktrace.cut"])
 
-	_, printed, found := strings.Cut(strings.ReplaceAll(ran.output, "\r\n", "\n"), "panic: with many goroutines")
+	output := ofCoverage.ReplaceAllString(strings.ReplaceAll(ran.output, "\r\n", "\n"), "")
+
+	_, printed, found := strings.Cut(output, "panic: with many goroutines")
 	if !found {
 		t.Fatalf("the program did not panic:\n%s", ran.output)
 	}

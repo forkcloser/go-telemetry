@@ -20,8 +20,42 @@ import (
 	"github.com/forkcloser/go-telemetry"
 )
 
-// TestARequestIsBoundedInBytes: 4 MiB of records at most, whatever their
-// count.
+// TestARequestIsCompressed: every request is zstd and says so, which the
+// stand-in holds each one to in every test; and records that are like one
+// another are a small part of their size on the way.
+func TestARequestIsCompressed(t *testing.T) {
+	t.Parallel()
+
+	got := receive(t)
+
+	config := got.config()
+	config.Interval = time.Hour
+
+	exporter := telemetry.New(config)
+	logger := slog.New(exporter.Handler(nil))
+
+	const logged = 200
+
+	for index := range logged {
+		logger.Info("a record like the ones around it", "index", index, "route", "/v1/doors/open")
+	}
+
+	shutdown(t, exporter)
+
+	if received := len(got.records()); received != logged {
+		t.Fatalf("%d records received, want %d", received, logged)
+	}
+
+	got.mu.Lock()
+	defer got.mu.Unlock()
+
+	if got.bodyBytes == 0 || got.sentBytes*4 > got.bodyBytes {
+		t.Errorf("%d bytes sent for requests of %d, want a quarter at most", got.sentBytes, got.bodyBytes)
+	}
+}
+
+// TestARequestIsBoundedInBytes: 4 MiB of records at most, before they are
+// compressed, whatever their count.
 func TestARequestIsBoundedInBytes(t *testing.T) {
 	t.Parallel()
 

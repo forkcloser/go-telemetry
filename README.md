@@ -63,7 +63,9 @@ What an exporter promises:
 - **What is dropped is seen.** `telemetry.log.dropped` and
   `telemetry.export.failed` are sent as metrics with the rest, and `Shutdown`
   returns how many records were still waiting when the program stopped.
-- **A request is small:** 512 records at most, and 4 MiB of them.
+- **A request is small:** 512 records at most, and 4 MiB of them, before it
+  is compressed with zstd, as every request is. OTLP has an endpoint take
+  gzip and leaves zstd to it, so the endpoint must be one that takes zstd.
 - **Metrics lose nothing to a failed request:** the sums are cumulative.
 - **Metrics do not wait for the logs,** nor the logs for them: each is sent
   every interval on a connection of its own, whatever the endpoint takes to
@@ -210,12 +212,13 @@ names.
 | `watch_linux.go` | The watcher as the first process of a container |
 | `const.go`, `errors.go` | The exported constants, and the one sentinel |
 
-The library imports the standard library, go-xhttp and `golang.org/x/sys`.
+The library imports the standard library, go-xhttp, `golang.org/x/sys`, and
+the zstd encoder of `github.com/klauspost/compress`: the standard library
+has none.
 The tests alone import OpenTelemetry's generated types, to decode what the
 library sent.
 
 ## What is not built
 
-- gzip on the requests.
 - Runtime metrics (goroutines, memory, garbage collection).
 - Traces.

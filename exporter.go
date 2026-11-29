@@ -17,12 +17,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/forkcloser/go-xhttp"
 )
 
 const (
-	// batchRecords and batchBytes bound one request of logs. A request the
-	// house's collector takes is 16 MiB at most.
+	// batchRecords and batchBytes bound one request of logs, as it is before
+	// it is compressed. A request the house's collector takes is 16 MiB at
+	// most.
 	batchRecords = 512
 	batchBytes   = 4 << 20
 	// recordBytes bounds one log record: a larger one is dropped and counted.
@@ -667,6 +670,43 @@ func reason(resp *http.Response, answer []byte) string {
 	return shown(said)
 }
 
+// compressor is the zstd encoder of every request, made when the first one
+// is sent and kept: it is what holds the tables a request is compressed
+// with, and to make them again for each is hundreds of kilobytes to
+// allocate and clear.
+//
+//nolint:gochecknoglobals // an encoder is the package's, as the memory it spares is the process's
+var compressor = sync.OnceValue(func() *zstd.Encoder {
+	// A megabyte: what an encoder keeps for good grows with its window, and
+	// records are like the ones just before them, not the ones megabytes
+	// back.
+	const window = 1 << 20
+
+	made, err := zstd.NewWriter(nil,
+		// The fastest level: an exporter's work is taken from the program's.
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		// One request at a time, each in the goroutine that sends it: the
+		// logs and the metrics are seldom at it together, and a second
+		// encoder would be kept for those moments alone.
+		zstd.WithEncoderConcurrency(1),
+		// What is kept from one request to the next is the program's memory.
+		zstd.WithLowerEncoderMem(true),
+		zstd.WithWindowSize(window),
+	)
+	if err != nil {
+		// Of options there are none of, which these are not.
+		panic(err)
+	}
+
+	return made
+})
+
+// compressed is the body of a request as one frame of zstd, which the house's
+// stores take and OTLP does not have every endpoint take.
+func compressed(body []byte) []byte {
+	return compressor().EncodeAll(body, nil)
+}
+
 // post sends one request. Anything but a 2xx is an error, and later says
 // whether the same request may be taken another time: the endpoint was not
 // reached, or answered 429, 502, 503 or 504, the statuses OTLP names as worth
@@ -677,7 +717,7 @@ func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, 
 	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, along.address, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, along.address, bytes.NewReader(compressed(body)))
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrExport, err)
 	}
@@ -685,6 +725,7 @@ func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, 
 	maps.Copy(req.Header, s.headers)
 
 	req.Header.Set("Content-Type", protobuf)
+	req.Header.Set("Content-Encoding", "zstd")
 
 	resp, err := along.client.Do(req)
 	if err != nil {

@@ -6,6 +6,7 @@ package telemetry_test
 // for slog handlers (testing/slogtest).
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"testing/slogtest"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	logsservice "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	metricsservice "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	common "go.opentelemetry.io/proto/otlp/common/v1"
@@ -60,6 +62,10 @@ type receiver struct {
 	// replyShort, when set, has a reply to a request that is taken say it is
 	// that many bytes longer than it is: one cut on its way.
 	replyShort int
+	// sentBytes is how many bytes the requests were as they came, and
+	// bodyBytes how many once they were no longer compressed.
+	sentBytes int
+	bodyBytes int
 	// asked is how many requests came, taken or not.
 	asked int
 	// onLogs, when set, is called for each request of logs before it is
@@ -88,10 +94,12 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 			got.before(r)
 		}
 
-		body, err := io.ReadAll(r.Body)
+		sent, err := io.ReadAll(r.Body)
 		if err != nil {
 			got.say(err.Error())
 		}
+
+		body := got.unpacked(r, sent)
 
 		got.mu.Lock()
 		got.asked++
@@ -179,6 +187,39 @@ func refuse(w http.ResponseWriter, status int, reply []byte, kind string) {
 	w.WriteHeader(status)
 
 	_, _ = w.Write(reply)
+}
+
+// unpacked is the body of a request as it was before it was compressed. The
+// stand-in complains of a request that is not compressed with zstd, and
+// keeps count of the bytes it was sent and of the bytes they were.
+func (r *receiver) unpacked(req *http.Request, sent []byte) []byte {
+	if encoding := req.Header.Get("Content-Encoding"); encoding != "zstd" {
+		r.sayf("a request with Content-Encoding %q, want zstd", encoding)
+
+		return sent
+	}
+
+	reader, err := zstd.NewReader(bytes.NewReader(sent))
+	if err != nil {
+		r.sayf("a request that says it is zstd and is not: %v", err)
+
+		return sent
+	}
+
+	defer reader.Close()
+
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		r.sayf("a request that says it is zstd and is not a whole frame of it: %v", err)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.sentBytes += len(sent)
+	r.bodyBytes += len(body)
+
+	return body
 }
 
 // say has the stand-in complain of what it was sent. It takes no lock: the

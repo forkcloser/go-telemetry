@@ -83,6 +83,9 @@ golangci:
             allow:
               # The requests go through the house's client.
               - github.com/forkcloser/go-xhttp
+              # The requests are compressed with zstd, which the standard
+              # library has no encoder of.
+              - github.com/klauspost/compress/zstd
               # The watcher: descriptors, signals and the terminal, on Unix;
               # what a handle is of, on Windows.
               - golang.org/x/sys/unix

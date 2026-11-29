@@ -291,14 +291,31 @@ func TestBoundsThatRepeatAreAMistake(t *testing.T) {
 	telemetry.New(telemetry.Config{}).Histogram("spread", "", "", 1, 1)
 }
 
-// absent is a value whose methods fail on the pointer that is nil.
+// absent is a value whose methods fail on the pointer that is nil. They
+// panic by their own word, and not by reading through the pointer: what is
+// tested is what the exporter makes of the panic, whatever raised it, and on
+// Windows a fault that a program recovers can write below its goroutine's
+// stack, on the processors whose saved state is the largest, and corrupt the
+// heap of this whole test binary (https://github.com/golang/go/issues/81238).
 type absent struct{ name string }
 
-func (a *absent) Error() string { return a.name }
+func (a *absent) Error() string {
+	if a == nil {
+		panic("Error, of the pointer that is nil")
+	}
+
+	return a.name
+}
 
 type unnamed struct{ name string }
 
-func (u *unnamed) String() string { return u.name }
+func (u *unnamed) String() string {
+	if u == nil {
+		panic("String, of the pointer that is nil")
+	}
+
+	return u.name
+}
 
 // bursting is a value whose own method panics.
 type bursting struct{}

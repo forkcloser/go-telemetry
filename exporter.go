@@ -3,23 +3,29 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/forkcloser/go-xhttp"
 )
 
 const (
-	// batchRecords and batchBytes bound one request of logs. A request the
-	// house's collector takes is 16 MiB at most.
+	// batchRecords and batchBytes bound one request of logs, as it is before
+	// it is compressed. A request the house's collector takes is 16 MiB at
+	// most.
 	batchRecords = 512
 	batchBytes   = 4 << 20
 	// recordBytes bounds one log record: a larger one is dropped and counted.
@@ -30,6 +36,9 @@ const (
 	exportTimeout = 30 * time.Second
 
 	scopeName = "github.com/forkcloser/go-telemetry"
+
+	// protobuf is the Content-Type of a request, and of the answer to it.
+	protobuf = "application/x-protobuf"
 )
 
 // The fields of OTLP's envelopes: the export requests, ResourceLogs and
@@ -61,11 +70,12 @@ type Config struct {
 	// Headers are added to every request.
 	Headers http.Header
 	// Transport is how the endpoint is reached: the exporter makes its own
-	// go-xhttp client under it, and uses no other. Its zero value is
-	// go-xhttp's baseline, https with a post-quantum hybrid key exchange
-	// only; an endpoint that needs less, an http one among them, is one the
-	// program says so of here, and New panics on one it has not. A program hands the exporter no client of its
-	// own and shares no connection with it.
+	// go-xhttp clients under it, one for the logs and one for the metrics,
+	// and uses no other. Its zero value is go-xhttp's baseline, https with a
+	// post-quantum hybrid key exchange only; an endpoint that needs less, an
+	// http one among them, is one the program says so of here, and New
+	// panics on one it has not. A program hands the exporter no client of
+	// its own and shares no connection with it.
 	Transport xhttp.Config
 	// Service, Version and Instance are the resource's service.name,
 	// service.version and service.instance.id. With no Instance, host.name
@@ -83,13 +93,21 @@ type Config struct {
 	// dropped and counted. Zero is DefaultQueue. The queue is 16 MiB at most
 	// whatever its count.
 	Queue int
-	// OnError is told each failed export. It must not log through this
-	// exporter's own handler.
+	// OnError is told each failed export, one at a time. It must not log
+	// through this exporter's own handler.
 	OnError func(error)
 	// CrashDelivery is how long a watcher ([Watch]) may take to deliver the
 	// report of a crash, which is how long it goes on after the program when
 	// the endpoint is out of reach; zero is DefaultCrashDelivery.
 	CrashDelivery time.Duration
+	// NoRuntimeMetrics leaves out the Go runtime's own metrics, which an
+	// exporter sends with the program's unless it is set: the goroutines,
+	// the memory used, allocated and aimed at, the collections done, and how
+	// the runtime is set, under the names OpenTelemetry's conventions give
+	// them, go.goroutine.count and go.memory.used among them. A name the
+	// program has an instrument of is the program's: the runtime's metric of
+	// that name is left out, set or not.
+	NoRuntimeMetrics bool
 }
 
 // Exporter sends an application's log records and metrics to an OTLP/HTTP
@@ -97,22 +115,35 @@ type Config struct {
 // take for now, because it is out of reach or answers 429, 502, 503 or 504,
 // wait in a queue in memory and are sent again at the next interval; when
 // the queue is full its oldest records are dropped and counted. A batch the
-// endpoint refuses outright is dropped.
+// endpoint refuses outright is dropped, and so are the records the endpoint
+// says it rejected of a batch it took.
+//
+// With the application's metrics it sends the Go runtime's own, unless its
+// Config says not to ([Config.NoRuntimeMetrics]).
 type Exporter struct {
 	// Nil for an exporter with no endpoint, which does nothing.
 	sender *sender
 }
 
+// way is where the requests of one kind go, and the client that takes them
+// there. The logs and the metrics have a client each, and so a connection
+// each: on one connection of HTTP/2 a request the endpoint is slow to read
+// fills the window the two would share, and the other waits behind it.
+type way struct {
+	address string
+	client  *http.Client
+}
+
 // sender is what an exporter with an endpoint is made of.
 type sender struct {
-	logsURL    string
-	metricsURL string
-	headers    http.Header
-	client     *http.Client
-	resource   []byte // a Resource message
-	interval   time.Duration
-	onError    func(error)
-	started    time.Time
+	logs     way
+	metrics  way
+	headers  http.Header
+	resource []byte // a Resource message
+	interval time.Duration
+	onError  func(error)
+	telling  sync.Mutex // held while onError is told
+	started  time.Time
 
 	// The log records waiting to be sent, each a LogRecord message, oldest
 	// first, and their bound.
@@ -134,6 +165,10 @@ type sender struct {
 	// What the exporter has to say about itself, sent as metrics.
 	droppedRecords *Counter
 	failedExports  *Counter
+
+	// What the Go runtime has to say about itself, sent with them; nil when
+	// the Config leaves it out.
+	runtime *runtimeReader
 }
 
 // New returns an exporter under config, and starts it. Shutdown stops it.
@@ -160,19 +195,18 @@ func New(config Config) *Exporter {
 	}
 
 	made := &sender{
-		logsURL:    base.JoinPath("v1", "logs").String(),
-		metricsURL: base.JoinPath("v1", "metrics").String(),
-		headers:    config.Headers,
-		client:     client,
-		resource:   resource(config),
-		interval:   interval,
-		onError:    config.OnError,
-		started:    time.Now(),
-		queueSize:  size,
-		full:       make(chan struct{}, 1),
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
-		byName:     map[string]instrument{},
+		logs:      way{address: base.JoinPath("v1", "logs").String(), client: client},
+		metrics:   way{address: base.JoinPath("v1", "metrics").String(), client: xhttp.NewClient(config.Transport)},
+		headers:   config.Headers,
+		resource:  resource(config),
+		interval:  interval,
+		onError:   config.OnError,
+		started:   time.Now(),
+		queueSize: size,
+		full:      make(chan struct{}, 1),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+		byName:    map[string]instrument{},
 	}
 
 	exporter := &Exporter{sender: made}
@@ -180,10 +214,14 @@ func New(config Config) *Exporter {
 	made.droppedRecords = exporter.Counter(
 		"telemetry.log.dropped",
 		"{record}",
-		"Log records dropped before they were sent: the queue was full, the record too large, the endpoint refused them, or the exporter stopped with the endpoint out of reach.",
+		"Log records dropped: the queue was full, the record too large, the endpoint refused or rejected them, or the exporter stopped with the endpoint out of reach.",
 	).With()
 	made.failedExports = exporter.Counter("telemetry.export.failed", "{request}",
-		"Export requests the endpoint did not take.").With()
+		"Export requests the endpoint did not take, in whole or in part.").With()
+
+	if !config.NoRuntimeMetrics {
+		made.runtime = newRuntimeReader()
+	}
 
 	go made.run()
 
@@ -283,27 +321,55 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// run sends at every interval and whenever a batch of records is waiting,
-// until told to stop, and once more then.
+// run sends the logs and the metrics, each on a schedule and a connection
+// of its own, until told to stop, and once more then. Neither waits for the
+// other: a request of logs the endpoint is slow to read or to answer, or a
+// round of several, holds no metrics back.
 func (s *sender) run() {
 	defer close(s.done)
+
+	logs := make(chan struct{})
+
+	go func() {
+		defer close(logs)
+
+		s.runLogs()
+	}()
 
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.full:
-			s.sendLogs()
 		case <-ticker.C:
-			s.sendLogs()
 			s.sendMetrics()
 		case <-s.stop:
-			s.sendLogs()
+			// The last metrics count what the last logs dropped.
+			<-logs
 			s.sendMetrics()
 
 			return
 		}
+	}
+}
+
+// runLogs sends the logs at every interval and whenever a batch of records
+// is waiting, until told to stop, and once more then.
+func (s *sender) runLogs() {
+	ticker := time.NewTicker(s.interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.full:
+		case <-ticker.C:
+		case <-s.stop:
+			s.sendLogs()
+
+			return
+		}
+
+		s.sendLogs()
 	}
 }
 
@@ -394,11 +460,12 @@ func (s *sender) putBack(batch [][]byte) {
 // request, until none of them is left or the endpoint cannot take one for
 // now: that batch goes back to the queue and waits for the next round. A
 // batch the endpoint refuses outright is dropped: sending it again would be
-// refused again.
+// refused again. So are the records of a batch the endpoint took and says it
+// rejected some of, as many as it says.
 //
 // What is logged while a round is at it waits for the next: a round that
 // went on for as long as records came would never end under a program that
-// logs steadily, and the metrics wait behind it.
+// logs steadily, and would send a record a request.
 func (s *sender) sendLogs() {
 	s.queueMu.Lock()
 	waiting := len(s.queue)
@@ -418,7 +485,7 @@ func (s *sender) sendLogs() {
 			records.nested(scopeEnvelopeItems, record)
 		}
 
-		later, err := s.post(context.Background(), s.logsURL, envelope(s.resource, records))
+		later, err := s.post(context.Background(), s.logs, envelope(s.resource, records))
 		if err == nil {
 			continue
 		}
@@ -431,11 +498,20 @@ func (s *sender) sendLogs() {
 			return
 		}
 
-		s.droppedRecords.Add(uint64(len(batch)))
+		// All of it; or of a request the endpoint took, as many as it says
+		// it rejected.
+		lost := int64(len(batch))
+
+		if some, took := errors.AsType[*partly](err); took {
+			lost = min(lost, some.lost)
+		}
+
+		s.droppedRecords.Add(uint64(lost)) // #nosec G115 -- between zero and the batch
 	}
 }
 
-// sendMetrics sends every instrument's series as they stand.
+// sendMetrics sends every instrument's series as they stand, and the Go
+// runtime's metrics unless the Config left them out.
 func (s *sender) sendMetrics() {
 	s.mu.Lock()
 	instruments := append([]instrument(nil), s.instruments...)
@@ -451,14 +527,30 @@ func (s *sender) sendMetrics() {
 		}
 	}
 
+	if s.runtime != nil {
+		for _, metric := range s.runtime.read(s.started, now, s.named) {
+			metrics.nested(scopeEnvelopeItems, metric)
+		}
+	}
+
 	if len(metrics) == 0 {
 		return
 	}
 
 	// A failed request loses nothing: the next one carries every sum again.
-	if _, err := s.post(context.Background(), s.metricsURL, envelope(s.resource, metrics)); err != nil {
+	if _, err := s.post(context.Background(), s.metrics, envelope(s.resource, metrics)); err != nil {
 		s.failed(err)
 	}
+}
+
+// named reports whether the program has an instrument of that name.
+func (s *sender) named(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, has := s.byName[name]
+
+	return has
 }
 
 // envelope wraps the items of one scope, log records or metrics already
@@ -483,44 +575,231 @@ func (s *sender) failed(err error) {
 	s.failedExports.Add(1)
 
 	if s.onError != nil {
+		// The logs and the metrics fail apart, and a program's OnError is
+		// told of one at a time.
+		s.telling.Lock()
+		defer s.telling.Unlock()
+
 		s.onError(err)
 	}
+}
+
+// The fields of what an OTLP endpoint answers. To a request it took, the same
+// for logs and for metrics: a response that holds a partial success, which
+// holds how many items were rejected and why. To a request it did not take:
+// a Status, which holds a message.
+const (
+	responsePartialSuccess = 1
+
+	partialRejected = 1
+	partialMessage  = 2
+
+	statusMessage = 2
+)
+
+// answerBytes bounds what is read of an endpoint's answer: OTLP has a client
+// bound it, at this size unless it has a reason for another, and take a
+// longer answer for a request that failed and is not to be sent again.
+const answerBytes = 4 << 20
+
+// partly is the error of a request the endpoint took, with a 2xx, and may not
+// have kept whole: it says it rejected some of the request's items, which
+// OTLP calls a partial success, or what it says could not be read. It is an
+// [ErrExport].
+type partly struct {
+	address string
+	// lost is how many items the endpoint says it rejected, and none when
+	// what it says was not read: nobody knows then.
+	lost int64
+	why  string
+}
+
+func (p *partly) Error() string { return fmt.Sprintf("%v: %s %s", ErrExport, p.address, p.why) }
+
+func (*partly) Unwrap() error { return ErrExport }
+
+// shown is what an endpoint said, as an error ends with it: its start, after
+// a colon, and nothing when it said nothing.
+func shown(said string) string {
+	const most = 512
+
+	said, _ = head(strings.TrimSpace(said), most)
+
+	// A start cut at the end of a line ends with that line's end.
+	if said = strings.TrimSpace(said); said == "" {
+		return ""
+	}
+
+	return ": " + said
+}
+
+// inProtobuf reports whether an answer says it is written as OTLP's are.
+func inProtobuf(resp *http.Response) bool {
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+
+	return err == nil && media == protobuf
+}
+
+// taken is what is wrong with a request the endpoint took, from its answer:
+// nothing, or a partly. An answer that is not under OTLP's Content-Type says
+// nothing. Neither does one that rejects nothing and has something to say
+// all the same, which is how an endpoint warns of a request it took whole.
+func taken(address string, resp *http.Response, answer []byte) error {
+	if !inProtobuf(resp) {
+		return nil
+	}
+
+	var (
+		// A message written in several parts is the parts one after the other.
+		partial []byte
+		count   int64
+		said    string
+	)
+
+	whole := read(answer, func(found field) {
+		if found.number == responsePartialSuccess && found.wire == wireBytes {
+			partial = append(partial, found.held...)
+		}
+	})
+
+	whole = whole && read(partial, func(found field) {
+		switch {
+		case found.number == partialRejected && found.wire == wireVarint:
+			count = int64(found.value) // #nosec G115 -- an int64 on the wire, negative as it was written
+		case found.number == partialMessage && found.wire == wireBytes:
+			said = string(found.held)
+		}
+	})
+
+	switch {
+	case !whole:
+		return &partly{address: address, why: "took the request, and its answer is not read: it is not well formed"}
+	case count <= 0:
+		return nil
+	}
+
+	return &partly{
+		address: address,
+		lost:    count,
+		why:     fmt.Sprintf("rejected %d of the items it was sent%s", count, shown(said)),
+	}
+}
+
+// reason is what an endpoint says of a request it did not take, as an error
+// ends with it: the message of its Status, or the start of an answer that is
+// something else, the page of a proxy before it for one.
+func reason(resp *http.Response, answer []byte) string {
+	if !inProtobuf(resp) {
+		return shown(string(answer))
+	}
+
+	said := ""
+
+	// Well formed to its end or not: the message comes first, and is not
+	// lost to what follows it.
+	read(answer, func(found field) {
+		if found.number == statusMessage && found.wire == wireBytes {
+			said = string(found.held)
+		}
+	})
+
+	return shown(said)
+}
+
+// compressor is the zstd encoder of every request, made when the first one
+// is sent and kept: it is what holds the tables a request is compressed
+// with, and to make them again for each is hundreds of kilobytes to
+// allocate and clear.
+//
+//nolint:gochecknoglobals // an encoder is the package's, as the memory it spares is the process's
+var compressor = sync.OnceValue(func() *zstd.Encoder {
+	// A megabyte: what an encoder keeps for good grows with its window, and
+	// records are like the ones just before them, not the ones megabytes
+	// back.
+	const window = 1 << 20
+
+	made, err := zstd.NewWriter(nil,
+		// The fastest level: an exporter's work is taken from the program's.
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		// One request at a time, each in the goroutine that sends it: the
+		// logs and the metrics are seldom at it together, and a second
+		// encoder would be kept for those moments alone.
+		zstd.WithEncoderConcurrency(1),
+		// What is kept from one request to the next is the program's memory.
+		zstd.WithLowerEncoderMem(true),
+		zstd.WithWindowSize(window),
+	)
+	if err != nil {
+		// Of options there are none of, which these are not.
+		panic(err)
+	}
+
+	return made
+})
+
+// compressed is the body of a request as one frame of zstd, which the house's
+// stores take and OTLP does not have every endpoint take.
+func compressed(body []byte) []byte {
+	return compressor().EncodeAll(body, nil)
 }
 
 // post sends one request. Anything but a 2xx is an error, and later says
 // whether the same request may be taken another time: the endpoint was not
 // reached, or answered 429, 502, 503 or 504, the statuses OTLP names as worth
-// sending again.
-func (s *sender) post(ctx context.Context, address string, body []byte) (later bool, err error) {
+// sending again. A 2xx whose answer says the endpoint rejected some of the
+// request, or cannot be read, is an error as well, a partly, and never one
+// to send again; nor is any answer longer than is read.
+func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, along.address, bytes.NewReader(compressed(body)))
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrExport, err)
 	}
 
 	maps.Copy(req.Header, s.headers)
 
-	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Content-Type", protobuf)
+	req.Header.Set("Content-Encoding", "zstd")
 
-	resp, err := s.client.Do(req)
+	resp, err := along.client.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("%w: %w", ErrExport, err)
 	}
 
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
-		return false, nil
-	}
-
-	const shown = 512
-
-	said, _ := io.ReadAll(io.LimitReader(resp.Body, shown))
 	// Without what the address may hold of a password, as the standard
 	// library's own errors name it.
-	err = fmt.Errorf("%w: %s answered %s: %s", ErrExport, req.URL.Redacted(), resp.Status, bytes.TrimSpace(said))
+	address := req.URL.Redacted()
+	took := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
+
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, answerBytes+1))
+
+	switch {
+	case len(answer) > answerBytes:
+		why := fmt.Sprintf(
+			"answered %s with more than %d MiB, which is not read",
+			resp.Status,
+			answerBytes>>20,
+		)
+
+		if took {
+			return false, &partly{address: address, why: why}
+		}
+
+		return false, fmt.Errorf("%w: %s %s", ErrExport, address, why)
+	case took && err != nil:
+		return false, &partly{
+			address: address,
+			why:     fmt.Sprintf("took the request, and its answer is not read: %v", err),
+		}
+	case took:
+		return false, taken(address, resp, answer)
+	}
+
+	err = fmt.Errorf("%w: %s answered %s%s", ErrExport, address, resp.Status, reason(resp, answer))
 
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

@@ -50,15 +50,53 @@ What an exporter promises:
   when it is back is the latest.
 - **A batch refused outright is dropped.** Any other status than those four
   would be the same the next time.
+- **Records the endpoint rejects are dropped too.** An endpoint may take a
+  request and answer that it rejected some of it, which OTLP calls a partial
+  success: as many log records as it says are counted as dropped, `OnError`
+  is told what it says of them, and nothing is sent again.
+- **An answer is read up to 4 MiB.** A longer one, to a request the endpoint
+  took or not, makes the request a failure that is not sent again, as OTLP
+  has it. So does the answer to a request it took that is not well formed:
+  what it rejected nobody knows, and nothing is counted as dropped.
+- **A warning is not told.** An endpoint may take a request whole and have
+  something to say all the same. `OnError` is of failures, and hears none.
 - **What is dropped is seen.** `telemetry.log.dropped` and
   `telemetry.export.failed` are sent as metrics with the rest, and `Shutdown`
   returns how many records were still waiting when the program stopped.
-- **A request is small:** 512 records at most, and 4 MiB of them.
+- **A request is small:** 512 records at most, and 4 MiB of them, before it
+  is compressed with zstd, as every request is. OTLP has an endpoint take
+  gzip and leaves zstd to it, so the endpoint must be one that takes zstd.
 - **Metrics lose nothing to a failed request:** the sums are cumulative.
+- **Metrics do not wait for the logs,** nor the logs for them: each is sent
+  every interval on a connection of its own, whatever the endpoint takes to
+  read or to answer the other.
+- **The Go runtime's metrics are sent with the program's,** unless
+  `Config.NoRuntimeMetrics` is set: under the names, the units and the kinds
+  [OpenTelemetry's conventions](https://opentelemetry.io/docs/specs/semconv/runtime/go-metrics/)
+  give them, read from `runtime/metrics` at each send.
+
+  | Metric | Unit | Is |
+  |---|---|---|
+  | `go.goroutine.count` | `{goroutine}` | The goroutines there are |
+  | `go.memory.used` | `By` | What the runtime has of the system and has not given back, by `go.memory.type`: `stack`, `other` |
+  | `go.memory.limit` | `By` | The memory limit, when one is set |
+  | `go.memory.gc.goal` | `By` | The heap the collector aims at |
+  | `go.memory.allocated` | `By` | The bytes allocated since the program started |
+  | `go.memory.allocations` | `{allocation}` | The allocations since the program started |
+  | `go.memory.gc.cycles` | `{gc_cycle}` | The collections done |
+  | `go.processor.limit` | `{thread}` | GOMAXPROCS |
+  | `go.config.gogc` | `%` | GOGC, and -1 when it is off |
+
+  A name the program has an instrument of is the program's, and the runtime's
+  metric of that name is left out. The three that only grow are counted from
+  the program's start and sent as sums since the exporter's. The conventions' histograms, of the scheduler's
+  latency and of the collector's pauses, and the processor time by state are
+  not sent.
 
 Every request goes through [go-xhttp](https://github.com/forkcloser/go-xhttp),
-and through nothing else: the exporter makes a client of its own under
-`Config.Transport`, which is go-xhttp's configuration. Its zero value is
+and through nothing else: the exporter makes clients of its own, one for the
+logs and one for the metrics, under `Config.Transport`, which is go-xhttp's
+configuration. Its zero value is
 https with a post-quantum hybrid key exchange only, and an endpoint that needs
 less is one the program says so of:
 
@@ -189,6 +227,7 @@ names.
 | `value.go` | slog values and attributes as OTLP's `AnyValue` and `KeyValue` |
 | `handler.go` | The `slog.Handler`: message as body, level as severity, a group as a map |
 | `metrics.go` | Counter, gauge, histogram; cumulative; 2000 series an instrument at most |
+| `runtime.go` | The Go runtime's own metrics, read from `runtime/metrics` at each send |
 | `exporter.go` | Configuration, the bounded queue, batches, the request |
 | `crash.go` | The crash record, the fingerprint, `Recovered` |
 | `watch.go` | `Watch`, the watcher beside a program, the delivery |
@@ -196,13 +235,12 @@ names.
 | `watch_linux.go` | The watcher as the first process of a container |
 | `const.go`, `errors.go` | The exported constants, and the one sentinel |
 
-The library imports the standard library, go-xhttp and `golang.org/x/sys`.
+The library imports the standard library, go-xhttp, `golang.org/x/sys`, and
+the zstd encoder of `github.com/klauspost/compress`: the standard library
+has none.
 The tests alone import OpenTelemetry's generated types, to decode what the
 library sent.
 
 ## What is not built
 
-- gzip on the requests.
-- Runtime metrics (goroutines, memory, garbage collection).
-- OTLP's partial-success answers: a 2xx is taken as "all of it".
 - Traces.

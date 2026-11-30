@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"runtime/debug"
@@ -120,8 +121,16 @@ func assigned() (string, []uintptr) {
 	var numbers []uintptr
 
 	for field := range strings.FieldsSeq(list) {
-		number, err := strconv.ParseUint(field, 10, 64)
+		// No wider than what it is kept in: a number a uintptr cannot hold is
+		// no number of this process's, and is not cut down to one that is.
+		number, err := strconv.ParseUint(field, 10, strconv.IntSize)
 		if err != nil {
+			return "", nil
+		}
+
+		// Nor past an int: a descriptor and a process's number are read as
+		// one further down, and a handle is far below.
+		if number > math.MaxInt {
 			return "", nil
 		}
 

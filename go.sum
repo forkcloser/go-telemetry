@@ -1,5 +1,5 @@
-github.com/forkcloser/go-xhttp v0.0.0-20261126200420-4cbf8add9e65 h1:V6SLDEjCU2LXNXDGxM5woT8o021GwXG07tW3BzUck6Y=
-github.com/forkcloser/go-xhttp v0.0.0-20261126200420-4cbf8add9e65/go.mod h1:mD5zcofiVbFJuKiOMTIWfgrz/E0j10Z7LNBnCUfrbbU=
+github.com/forkcloser/go-xhttp v0.0.0-20261201190933-df996fd9fc21 h1:NshWQKSKPIsv/kBLxl8tDLfAAMpPPsSRJtLZc1DclNE=
+github.com/forkcloser/go-xhttp v0.0.0-20261201190933-df996fd9fc21/go.mod h1:mD5zcofiVbFJuKiOMTIWfgrz/E0j10Z7LNBnCUfrbbU=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=

@@ -522,7 +522,9 @@ func TestALongStackIsCutAtItsEnd(t *testing.T) {
 // TestAReportTheEndpointDoesNotTake: one the endpoint cannot take for now is
 // sent again until it does, within the time the watcher is given; one it
 // cannot take in that time, or refuses, is given up and said on standard
-// error.
+// error. One it refuses is sent once: so is one it fails with a status OTLP
+// does not have sent again for, and one it asks to wait for longer than the
+// watcher has.
 func TestAReportTheEndpointDoesNotTake(t *testing.T) {
 	t.Parallel()
 
@@ -533,9 +535,9 @@ func TestAReportTheEndpointDoesNotTake(t *testing.T) {
 
 	again, output := start(t, "faults", back.URL)
 
-	// The watcher's first try has been refused; the endpoint is back for
-	// its second.
-	back.waitAsked(t)
+	// The watcher's first three tries have been refused; the endpoint is
+	// back for its fourth.
+	back.arrived(t, logsPath, 3)
 	back.setAnswer(0)
 
 	if ran := finish(
@@ -552,12 +554,38 @@ func TestAReportTheEndpointDoesNotTake(t *testing.T) {
 		)
 	}
 
-	for name, answer := range map[string]int{
-		"an endpoint away for longer than the watcher waits": http.StatusServiceUnavailable,
-		"an endpoint that refuses the report":                http.StatusBadRequest,
+	// No sooner than three quarters of a second, then of two, then of four.
+	came := back.arrived(t, logsPath, 4)
+
+	for nth, least := range []time.Duration{750 * time.Millisecond, 1500 * time.Millisecond, 3 * time.Second} {
+		if waited := came[nth+1].Sub(came[nth]); waited < least {
+			t.Errorf("try %d came %v after the one before, want no sooner than %v", nth+2, waited, least)
+		}
+	}
+
+	// The first wait is a second and a quarter at most: as much again is
+	// what a busy machine is allowed.
+	if waited := came[1].Sub(came[0]); waited > 2500*time.Millisecond {
+		t.Errorf("the second try came %v after the first, want a second, a quarter less or more", waited)
+	}
+
+	type answer struct {
+		status     int
+		retryAfter string
+		// once is whether the report is sent once and no more.
+		once bool
+	}
+
+	for name, given := range map[string]answer{
+		"an endpoint away for longer than the watcher waits": {status: http.StatusServiceUnavailable},
+		"an endpoint that refuses the report":                {status: http.StatusBadRequest, once: true},
+		"an endpoint that fails":                             {status: http.StatusInternalServerError, once: true},
+		"an endpoint that times the request out":             {status: http.StatusRequestTimeout, once: true},
+		"an endpoint that asks for longer than the watcher has": {
+			status: http.StatusServiceUnavailable, retryAfter: "5", once: true,
+		},
 	} {
-		away := receive(t)
-		away.setAnswer(answer)
+		away := turnedAway(t, func(got *receiver) { got.answer, got.retryAfter = given.status, given.retryAfter })
 
 		started := time.Now()
 
@@ -573,9 +601,100 @@ func TestAReportTheEndpointDoesNotTake(t *testing.T) {
 			)
 		}
 
+		if sent := away.requests(logsPath); given.once && sent != 1 {
+			t.Errorf("%s: the report was sent %d times, want once", name, sent)
+		}
+
 		if took := time.Since(started); took > patient/2 {
 			t.Errorf("%s: the watcher went on for %v, given 1.5 s", name, took)
 		}
+	}
+}
+
+// TestTheWatcherAsksToTheEndOfItsTime: an endpoint that stays away is asked
+// again through the 30 seconds a watcher has when its Config names no other
+// time, and is never left alone for much more than eight: six times at
+// least, where a wait that went on doubling spends that time on five tries
+// or on a wait of twelve seconds and more.
+func TestTheWatcherAsksToTheEndOfItsTime(t *testing.T) {
+	t.Parallel()
+
+	away := turnedAway(t, func(got *receiver) { got.answer = http.StatusServiceUnavailable })
+
+	started := time.Now()
+
+	ran := watchedProgram(t, "faults", away.URL)
+
+	if ran.status != 2 || !strings.Contains(ran.output, "was not delivered") || len(away.records()) != 0 {
+		t.Errorf("status %d, %d records\n%s", ran.status, len(away.records()), ran.output)
+	}
+
+	if took := time.Since(started); took > telemetry.DefaultCrashDelivery+patient/4 {
+		t.Errorf("the watcher went on for %v, given %v", took, telemetry.DefaultCrashDelivery)
+	}
+
+	const tries = 6
+
+	sent := away.requests(logsPath)
+	if sent < tries {
+		t.Fatalf("the report was sent %d times in %v, want %d at least", sent, telemetry.DefaultCrashDelivery, tries)
+	}
+
+	came := away.arrived(t, logsPath, sent)
+
+	// Eight seconds is the longest of the watcher's own waits; the rest is
+	// what a busy machine is allowed.
+	const longest = 10 * time.Second
+
+	for nth := range came[1:] {
+		if waited := came[nth+1].Sub(came[nth]); waited > longest {
+			t.Errorf("try %d came %v after the one before, want no later than %v", nth+2, waited, longest)
+		}
+	}
+
+	// No count of tries ends it: when the sixth came with the time left for
+	// one more wait, of eight seconds at most and a second to spare, there
+	// is a seventh.
+	const room = telemetry.DefaultCrashDelivery - 9*time.Second
+
+	if sixth := came[tries-1].Sub(came[0]); sixth <= room && sent == tries {
+		t.Errorf(
+			"the report was sent %d times, the last %v after the first; want one more in the time left",
+			sent,
+			sixth,
+		)
+	}
+}
+
+// TestTheWatcherObeysARetryAfter: an endpoint that cannot take the report
+// for now and asks for a wait, one the watcher has the time for and longer
+// than any wait of its own, is sent the report again no sooner, and takes it
+// then.
+func TestTheWatcherObeysARetryAfter(t *testing.T) {
+	t.Parallel()
+
+	const asks = 9 * time.Second
+
+	back := turnedAway(t, func(got *receiver) {
+		got.answer = http.StatusServiceUnavailable
+		got.retryAfter = "9"
+	})
+
+	again, output := start(t, "faults", back.URL)
+
+	back.arrived(t, logsPath, 1)
+	back.back()
+
+	ran := finish(t, again, output)
+
+	if ran.status != 2 || len(back.records()) != 1 || strings.Contains(ran.output, "was not delivered") {
+		t.Errorf("status %d, %d records\n%s", ran.status, len(back.records()), ran.output)
+	}
+
+	came := back.arrived(t, logsPath, 2)
+
+	if waited := came[1].Sub(came[0]); waited < asks {
+		t.Errorf("the report was sent again %v after the endpoint asked for %v", waited, asks)
 	}
 }
 

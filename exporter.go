@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,8 +104,10 @@ type Config struct {
 	// through this exporter's own handler.
 	OnError func(error)
 	// CrashDelivery is how long a watcher ([Watch]) may take to deliver the
-	// report of a crash, which is how long it goes on after the program when
-	// the endpoint is out of reach; zero is DefaultCrashDelivery.
+	// report of a crash, and so the longest it goes on after the program
+	// when the endpoint is out of reach: it stops sooner, once the wait
+	// before its next try would not end in that time. Zero is
+	// DefaultCrashDelivery.
 	CrashDelivery time.Duration
 	// NoRuntimeMetrics leaves out the Go runtime's own metrics, which an
 	// exporter sends with the program's unless it is set: the goroutines,
@@ -181,6 +184,13 @@ func (w *way) heard(later bool, resp *http.Response) {
 
 // resting reports whether the endpoint is still owed a wait.
 func (w *way) resting() bool { return time.Now().Before(w.until) }
+
+// sentAgain are the statuses OTLP names as worth sending a request again for.
+func sentAgain() []int {
+	return []int{
+		http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+	}
+}
 
 // sender is what an exporter with an endpoint is made of.
 type sender struct {
@@ -548,7 +558,7 @@ func (s *sender) sendLogs() {
 			records.nested(scopeEnvelopeItems, record)
 		}
 
-		later, err := s.post(context.Background(), &s.logs, envelope(s.resource, records))
+		later, err := s.export(&s.logs, envelope(s.resource, records))
 		if err == nil {
 			continue
 		}
@@ -601,7 +611,7 @@ func (s *sender) sendMetrics() {
 	}
 
 	// A failed request loses nothing: the next one carries every sum again.
-	if _, err := s.post(context.Background(), &s.metrics, envelope(s.resource, metrics)); err != nil {
+	if _, err := s.export(&s.metrics, envelope(s.resource, metrics)); err != nil {
 		s.failed(err)
 	}
 }
@@ -806,21 +816,32 @@ func compressed(body []byte) []byte {
 	return compressor().EncodeAll(body, nil)
 }
 
-// post sends one request. Anything but a 2xx is an error, and later says
-// whether the same request may be taken another time: the endpoint was not
-// reached, or answered 429, 502, 503 or 504, the statuses OTLP names as worth
-// sending again. A 2xx whose answer says the endpoint rejected some of the
-// request, or cannot be read, is an error as well, a partly, and never one
-// to send again; nor is any answer longer than is read. The way keeps what
-// the endpoint is owed after it.
-func (s *sender) post(ctx context.Context, along *way, body []byte) (later bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
+// export is post for an exporter's request, which exportTimeout bounds.
+func (s *sender) export(along *way, body []byte) (later bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), exportTimeout)
 	defer cancel()
 
+	return s.post(ctx, along, body)
+}
+
+// post sends one request, within ctx. Anything but a 2xx is an error, and
+// later says whether the same request may be taken another time: the
+// endpoint was not reached, or answered 429, 502, 503 or 504, the statuses
+// OTLP names as worth sending again. A 2xx whose answer says the endpoint
+// rejected some of the request, or cannot be read, is an error as well, a
+// partly, and never one to send again; nor is any answer longer than is
+// read. The way keeps what the endpoint is owed after it.
+func (s *sender) post(ctx context.Context, along *way, body []byte) (later bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, along.address, bytes.NewReader(compressed(body)))
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", ErrExport, err)
 	}
+
+	// Every request is one that may be sent twice, as it is when the endpoint
+	// could not take it: the entry says so to a transport, and one with no
+	// value puts no header on the wire. Before the program's headers, which
+	// may hold a key of their own.
+	req.Header["Idempotency-Key"] = nil
 
 	maps.Copy(req.Header, s.headers)
 
@@ -869,10 +890,5 @@ func (s *sender) post(ctx context.Context, along *way, body []byte) (later bool,
 
 	err = fmt.Errorf("%w: %s answered %s%s", ErrExport, address, resp.Status, reason(resp, answer))
 
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true, err
-	default:
-		return false, err
-	}
+	return slices.Contains(sentAgain(), resp.StatusCode), err
 }

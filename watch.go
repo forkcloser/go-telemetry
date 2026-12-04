@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/forkcloser/go-xhttp/retry"
 )
 
 const (
@@ -215,8 +217,9 @@ func report(ctx context.Context, config Config, ended crash) {
 	}
 }
 
-// deliver sends one record, again while the endpoint cannot take it for now,
-// for as long as config and ctx allow and no longer.
+// deliver sends one record, again while the endpoint cannot take it for now
+// and after the wait it is owed, for as long as config and ctx allow and no
+// longer.
 func deliver(ctx context.Context, config Config, record []byte) error {
 	base, client := config.reached()
 
@@ -228,6 +231,19 @@ func deliver(ctx context.Context, config Config, record []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, within)
 	defer cancel()
 
+	// The watcher's own waits stay short, so that it asks to the end of its
+	// time; one the endpoint asks for may take all of that time.
+	const first, longest = time.Second, 8 * time.Second
+
+	// Until the deadline, which is what ends it: no count of retries does.
+	client.Transport = retry.NewTransport(client.Transport, retry.Options{
+		Retries:       math.MaxInt,
+		Backoff:       first,
+		MaxBackoff:    longest,
+		MaxRetryAfter: within,
+		Statuses:      sentAgain(),
+	})
+
 	sending := &sender{
 		logs:     way{address: base.JoinPath("v1", "logs").String(), client: client},
 		headers:  config.Headers,
@@ -238,22 +254,9 @@ func deliver(ctx context.Context, config Config, record []byte) error {
 
 	records.nested(scopeEnvelopeItems, record)
 
-	body := envelope(sending.resource, records)
+	_, err := sending.post(ctx, &sending.logs, envelope(sending.resource, records))
 
-	const first, longest = time.Second, 8 * time.Second
-
-	for wait := first; ; wait = min(2*wait, longest) {
-		later, err := sending.post(ctx, &sending.logs, body)
-		if err == nil || !later {
-			return err
-		}
-
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return err
-		}
-	}
+	return err
 }
 
 // watched is Watch in the program under a watcher that is the first process:

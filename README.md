@@ -189,13 +189,17 @@ carries:
 - `crash.stacktrace.cut`, the bytes left out of a text longer than 64 KiB.
 
 The watcher takes 30 seconds at most to deliver (`Config.CrashDelivery`),
-sending again while the endpoint cannot take the report for now. Past that
-the report is lost, and standard error says so. Of a report the endpoint
+sending again while the endpoint cannot take the report for now: after a
+second, then twice as long each time up to eight seconds, or after what the
+endpoint's `Retry-After` asks. A report it does not deliver is lost, and
+standard error says so: one the endpoint refuses, one whose next wait would
+not end in time, and one that fails in a way no other attempt changes, a
+certificate that is not trusted. Of a report the endpoint
 took with an answer that could not be read, it says that it was sent and
 that whether the endpoint kept it is not known. When the endpoint is away
-that is how long the watcher goes on after a crash: as the first process of
-a container it holds up the exit, and so the restart, that long; beside the
-program it holds the program's standard error open that long.
+the watcher goes on for up to those 30 seconds after a crash: as the first
+process of a container it holds up the exit, and so the restart, that long;
+beside the program it holds the program's standard error open that long.
 
 With no endpoint in its `Config`, `Watch` starts nothing and there is one
 process: a program that is not to be watched, under a debugger say, gives it

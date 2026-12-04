@@ -20,6 +20,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/forkcloser/go-xhttp"
+	"github.com/forkcloser/go-xhttp/retry"
 )
 
 const (
@@ -34,6 +35,11 @@ const (
 	queueBytes = 16 << 20
 	// exportTimeout bounds one request.
 	exportTimeout = 30 * time.Second
+	// longestWait bounds how long an endpoint that could not take a request
+	// for now is left alone before the next when it names no wait, and
+	// longestAsked when it names one, whatever it asks for.
+	longestWait  = time.Minute
+	longestAsked = 5 * time.Minute
 
 	scopeName = "github.com/forkcloser/go-telemetry"
 
@@ -113,10 +119,18 @@ type Config struct {
 // Exporter sends an application's log records and metrics to an OTLP/HTTP
 // endpoint. It never makes the application wait. Records the endpoint cannot
 // take for now, because it is out of reach or answers 429, 502, 503 or 504,
-// wait in a queue in memory and are sent again at the next interval; when
+// wait in a queue in memory and are sent again at a later interval; when
 // the queue is full its oldest records are dropped and counted. A batch the
 // endpoint refuses outright is dropped, and so are the records the endpoint
 // says it rejected of a batch it took.
+//
+// An endpoint that could not take a request for now is left alone before the
+// next: for as long as its Retry-After asks, or for a wait that starts at the
+// interval and doubles with each request in a row it could not take, drawn
+// at random around that: a minute at most of its own, and five when the
+// endpoint asks. The logs and
+// the metrics each wait on their own, and a request the endpoint answers
+// otherwise ends the wait. Shutdown sends what is held whatever the wait.
 //
 // With the application's metrics it sends the Go runtime's own, unless its
 // Config says not to ([Config.NoRuntimeMetrics]).
@@ -125,14 +139,48 @@ type Exporter struct {
 	sender *sender
 }
 
-// way is where the requests of one kind go, and the client that takes them
-// there. The logs and the metrics have a client each, and so a connection
-// each: on one connection of HTTP/2 a request the endpoint is slow to read
-// fills the window the two would share, and the other waits behind it.
+// way is where the requests of one kind go, the client that takes them
+// there, and what the endpoint is owed before the next. The logs and the
+// metrics have a client each, and so a connection each: on one connection of
+// HTTP/2 a request the endpoint is slow to read fills the window the two
+// would share, and the other waits behind it. A way is the one goroutine's
+// that sends along it.
 type way struct {
 	address string
 	client  *http.Client
+
+	// waits are how long the endpoint is left alone after a request it could
+	// not take for now, turned how many it could not take in a row, and until
+	// the time before which an exporter sends it no other.
+	waits  retry.Options
+	turned int
+	until  time.Time
 }
+
+// heard keeps what the endpoint is owed after a request. After one it could
+// not take for now, answered with resp or not at all, that is the wait a
+// retry would make: what its Retry-After asks, or a backoff longer with each
+// such request in a row. After any other, nothing.
+func (w *way) heard(later bool, resp *http.Response) {
+	if !later {
+		w.turned = 0
+
+		return
+	}
+
+	w.turned++
+
+	wait, obeyed := w.waits.Delay(w.turned, resp)
+	if !obeyed {
+		// It asks for longer than is obeyed: the longest that is, then.
+		wait = w.waits.MaxRetryAfter
+	}
+
+	w.until = time.Now().Add(wait)
+}
+
+// resting reports whether the endpoint is still owed a wait.
+func (w *way) resting() bool { return time.Now().Before(w.until) }
 
 // sender is what an exporter with an endpoint is made of.
 type sender struct {
@@ -194,9 +242,16 @@ func New(config Config) *Exporter {
 		size = DefaultQueue
 	}
 
+	// No shorter than the interval, which is when the next request would go.
+	waits := retry.Options{Backoff: interval, MaxBackoff: longestWait, MaxRetryAfter: longestAsked}
+
 	made := &sender{
-		logs:      way{address: base.JoinPath("v1", "logs").String(), client: client},
-		metrics:   way{address: base.JoinPath("v1", "metrics").String(), client: xhttp.NewClient(config.Transport)},
+		logs: way{address: base.JoinPath("v1", "logs").String(), client: client, waits: waits},
+		metrics: way{
+			address: base.JoinPath("v1", "metrics").String(),
+			client:  xhttp.NewClient(config.Transport),
+			waits:   waits,
+		},
 		headers:   config.Headers,
 		resource:  resource(config),
 		interval:  interval,
@@ -324,7 +379,9 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 // run sends the logs and the metrics, each on a schedule and a connection
 // of its own, until told to stop, and once more then. Neither waits for the
 // other: a request of logs the endpoint is slow to read or to answer, or a
-// round of several, holds no metrics back.
+// round of several, holds no metrics back. Nor does a wait the endpoint is
+// owed for the one hold the other; the last of each is sent whatever the
+// wait.
 func (s *sender) run() {
 	defer close(s.done)
 
@@ -342,7 +399,9 @@ func (s *sender) run() {
 	for {
 		select {
 		case <-ticker.C:
-			s.sendMetrics()
+			if !s.metrics.resting() {
+				s.sendMetrics()
+			}
 		case <-s.stop:
 			// The last metrics count what the last logs dropped.
 			<-logs
@@ -354,7 +413,8 @@ func (s *sender) run() {
 }
 
 // runLogs sends the logs at every interval and whenever a batch of records
-// is waiting, until told to stop, and once more then.
+// is waiting, unless the endpoint is owed a wait, until told to stop, and
+// once more then.
 func (s *sender) runLogs() {
 	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
@@ -369,7 +429,10 @@ func (s *sender) runLogs() {
 			return
 		}
 
-		s.sendLogs()
+		// A batch that fills during a wait does not cut it short.
+		if !s.logs.resting() {
+			s.sendLogs()
+		}
 	}
 }
 
@@ -458,7 +521,7 @@ func (s *sender) putBack(batch [][]byte) {
 
 // sendLogs sends the records that are waiting when it is called, a batch a
 // request, until none of them is left or the endpoint cannot take one for
-// now: that batch goes back to the queue and waits for the next round. A
+// now: that batch goes back to the queue and waits for a later round. A
 // batch the endpoint refuses outright is dropped: sending it again would be
 // refused again. So are the records of a batch the endpoint took and says it
 // rejected some of, as many as it says.
@@ -485,7 +548,7 @@ func (s *sender) sendLogs() {
 			records.nested(scopeEnvelopeItems, record)
 		}
 
-		later, err := s.post(context.Background(), s.logs, envelope(s.resource, records))
+		later, err := s.post(context.Background(), &s.logs, envelope(s.resource, records))
 		if err == nil {
 			continue
 		}
@@ -538,7 +601,7 @@ func (s *sender) sendMetrics() {
 	}
 
 	// A failed request loses nothing: the next one carries every sum again.
-	if _, err := s.post(context.Background(), s.metrics, envelope(s.resource, metrics)); err != nil {
+	if _, err := s.post(context.Background(), &s.metrics, envelope(s.resource, metrics)); err != nil {
 		s.failed(err)
 	}
 }
@@ -748,8 +811,9 @@ func compressed(body []byte) []byte {
 // reached, or answered 429, 502, 503 or 504, the statuses OTLP names as worth
 // sending again. A 2xx whose answer says the endpoint rejected some of the
 // request, or cannot be read, is an error as well, a partly, and never one
-// to send again; nor is any answer longer than is read.
-func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, err error) {
+// to send again; nor is any answer longer than is read. The way keeps what
+// the endpoint is owed after it.
+func (s *sender) post(ctx context.Context, along *way, body []byte) (later bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, exportTimeout)
 	defer cancel()
 
@@ -763,7 +827,11 @@ func (s *sender) post(ctx context.Context, along way, body []byte) (later bool, 
 	req.Header.Set("Content-Type", protobuf)
 	req.Header.Set("Content-Encoding", "zstd")
 
-	resp, err := along.client.Do(req)
+	var resp *http.Response
+
+	defer func() { along.heard(later, resp) }()
+
+	resp, err = along.client.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("%w: %w", ErrExport, err)
 	}

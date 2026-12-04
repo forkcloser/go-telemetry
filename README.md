@@ -44,7 +44,17 @@ What an exporter promises:
   memory and the call returns.
 - **What the endpoint cannot take for now is kept.** When the endpoint is out
   of reach, or answers 429, 502, 503 or 504, the batch goes back to the queue
-  and is sent again at the next interval, in order.
+  and is sent again at a later interval, in order.
+- **An endpoint that cannot take a request for now is left alone before the
+  next,** as OTLP asks of a client: for as long as its `Retry-After` says,
+  or for a wait that starts at the interval and doubles with each request in
+  a row it could not take, drawn at random around that so that the programs
+  it turned away together do not come back together. No wait of its own is
+  longer than a minute, and none the endpoint asks for longer than five,
+  whatever it asks. The logs and the metrics each
+  wait on their own, a batch that fills meanwhile does not cut a wait short,
+  a request the endpoint answers otherwise ends it, and `Shutdown` sends
+  what is held whatever the wait.
 - **The queue has a cap:** 2048 records by default (`Config.Queue`) and
   16 MiB. Past it the oldest records are dropped, so what the endpoint finds
   when it is back is the latest.

@@ -243,7 +243,7 @@ func deliver(ctx context.Context, config Config, record []byte) error {
 	const first, longest = time.Second, 8 * time.Second
 
 	for wait := first; ; wait = min(2*wait, longest) {
-		later, err := sending.post(ctx, sending.logs, body)
+		later, err := sending.post(ctx, &sending.logs, body)
 		if err == nil || !later {
 			return err
 		}

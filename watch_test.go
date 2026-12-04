@@ -599,3 +599,64 @@ func TestAReportTheEndpointRejectsIsNotDelivered(t *testing.T) {
 			ran.status, len(back.records()), ran.output)
 	}
 }
+
+// TestAReportTakenWithAnAnswerNotReadIsSaidSent: an endpoint that takes the
+// request, and whose answer is not read, may have kept the report. Standard
+// error says what is known, that the report was sent and that nobody knows
+// whether it was kept, and not that it was not delivered; and the report is
+// not sent again.
+func TestAReportTakenWithAnAnswerNotReadIsSaidSent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sent         = "telemetry: the report of this crash was sent, and whether the endpoint kept it is not known: "
+		unread       = "/v1/logs took the request, and its answer is not read: "
+		notDelivered = "was not delivered"
+	)
+
+	whole := rejecting(t, 1, "never read to its end")
+
+	type answer struct {
+		body []byte
+		// short is how many bytes the answer says it has and does not.
+		short int
+		want  string
+	}
+
+	for name, given := range map[string]answer{
+		"not well formed": {body: whole[:len(whole)-1], want: unread + "it is not well formed"},
+		"longer than is read": {
+			body: oversized(t),
+			want: "/v1/logs answered 200 OK with more than 4 MiB, which is not read",
+		},
+		"cut on its way": {body: whole, short: 10, want: unread + "unexpected EOF"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			back := receive(t)
+			back.setReply(logsPath, given.body)
+
+			back.mu.Lock()
+			back.replyShort = given.short
+			back.mu.Unlock()
+
+			ran := watchedProgram(t, "faults", back.URL)
+
+			// The whole line: nothing of the error that says the endpoint
+			// did not take the batch.
+			line := sent + back.URL + given.want + "\n"
+
+			if ran.status != 2 || !strings.Contains(ran.output, line) ||
+				strings.Contains(ran.output, notDelivered) ||
+				strings.Contains(ran.output, telemetry.ErrExport.Error()) {
+				t.Errorf("status %d, want 2, and standard error to say %q and nothing of a report not delivered\n%s",
+					ran.status, line, ran.output)
+			}
+
+			if received := len(back.records()); received != 1 {
+				t.Errorf("the endpoint received %d records, want the report, once", received)
+			}
+		})
+	}
+}

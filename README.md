@@ -180,7 +180,9 @@ carries:
 
 The watcher takes 30 seconds at most to deliver (`Config.CrashDelivery`),
 sending again while the endpoint cannot take the report for now. Past that
-the report is lost, and standard error says so. When the endpoint is away
+the report is lost, and standard error says so. Of a report the endpoint
+took with an answer that could not be read, it says that it was sent and
+that whether the endpoint kept it is not known. When the endpoint is away
 that is how long the watcher goes on after a crash: as the first process of
 a container it holds up the exit, and so the restart, that long; beside the
 program it holds the program's standard error open that long.

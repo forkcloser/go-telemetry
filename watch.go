@@ -193,10 +193,24 @@ func collected(output io.Reader) (string, int) {
 	return string(text), int(rest)
 }
 
-// report sends the record of a crash, within ctx, and says so on standard
-// error when the endpoint did not take it.
+// report sends the record of a crash, within ctx, and says on standard error
+// what is known of one the endpoint is not known to have kept: that it was
+// not delivered, or that it was sent and the endpoint's answer was not read.
 func report(ctx context.Context, config Config, ended crash) {
-	if err := deliver(ctx, config, ended.record()); err != nil {
+	err := deliver(ctx, config, ended.record())
+
+	switch some, took := errors.AsType[*partly](err); {
+	case err == nil:
+	case took && some.lost == 0:
+		// Without the error's own start, which says the endpoint did not
+		// take what it took.
+		fmt.Fprintf(
+			os.Stderr,
+			"telemetry: the report of this crash was sent, and whether the endpoint kept it is not known: %s %s\n",
+			some.address,
+			some.why,
+		)
+	default:
 		fmt.Fprintf(os.Stderr, "telemetry: the report of this crash was not delivered: %v\n", err)
 	}
 }

@@ -78,11 +78,15 @@ type Config struct {
 	Headers http.Header
 	// Transport is how the endpoint is reached: the exporter makes its own
 	// go-xhttp clients under it, one for the logs and one for the metrics,
-	// and uses no other. Its zero value is go-xhttp's baseline, https with a
-	// post-quantum hybrid key exchange only; an endpoint that needs less, an
-	// http one among them, is one the program says so of here, and New
-	// panics on one it has not. A program hands the exporter no client of
-	// its own and shares no connection with it.
+	// and uses no other. Its zero value is go-xhttp's strictest: https, one
+	// key exchange, the curve P-384 with ML-KEM-1024, and an endpoint known
+	// by keys of ML-DSA-87 or of the curve P-521 from its root down, which
+	// is an endpoint under an authority of the program's own. An endpoint
+	// that needs less is one the program says so of here: a collector of
+	// the public web with go-xhttp's AnyHybrid and AnyKeys, most often,
+	// and an http one with Cleartext, which New panics on when it has not
+	// been said. A program hands the exporter no client of its own and
+	// shares no connection with it.
 	Transport xhttp.Config
 	// Service, Version and Instance are the resource's service.name,
 	// service.version and service.instance.id. With no Instance, host.name

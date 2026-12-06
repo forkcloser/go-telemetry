@@ -1,9 +1,16 @@
 package telemetry_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"log/slog"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -613,18 +620,55 @@ func TestAnErrorDoesNotTellTheEndpointsPassword(t *testing.T) {
 	}
 }
 
-// secured is the stand-in over https, with a certificate of its own, and
-// over HTTP/2 as an https endpoint is reached.
-func secured(tb testing.TB) *receiver {
+// secured is the stand-in over https and over HTTP/2, as an https endpoint
+// is reached, with a certificate of its own: signed by itself, on the curve
+// P-521, which the zero Transport takes; or, when lesser is set, the one
+// net/http/httptest gives a server, of RSA and 2048 bits, which it does not.
+func secured(tb testing.TB, lesser bool) *receiver {
 	tb.Helper()
 
 	return stand(tb, func(handler http.Handler) *httptest.Server {
 		server := httptest.NewUnstartedServer(handler)
 		server.EnableHTTP2 = true
+
+		if !lesser {
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{onP521(tb)}, MinVersion: tls.VersionTLS13}
+		}
+
 		server.StartTLS()
 
 		return server
 	}, func(what string) { tb.Error(what) })
+}
+
+// onP521 is the certificate of a server at this host's addresses, signed by
+// itself and so its own root, with a key on the curve P-521.
+func onP521(tb testing.TB) tls.Certificate {
+	tb.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "a telemetry endpoint"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+	}
+
+	encoded, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	return tls.Certificate{Certificate: [][]byte{encoded}, PrivateKey: key}
 }
 
 // TestTheMetricsDoNotWaitForLogsTheEndpointHasNotRead: over HTTP/2 the
@@ -635,7 +679,7 @@ func secured(tb testing.TB) *receiver {
 func TestTheMetricsDoNotWaitForLogsTheEndpointHasNotRead(t *testing.T) {
 	t.Parallel()
 
-	got := secured(t)
+	got := secured(t, false)
 
 	arrived, kept := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(kept) })
@@ -701,7 +745,7 @@ func TestTheMetricsDoNotWaitForLogsTheEndpointHasNotRead(t *testing.T) {
 func TestTheExporterReachesItsEndpointUnderItsTransport(t *testing.T) {
 	t.Parallel()
 
-	got := secured(t)
+	got := secured(t, false)
 
 	roots := x509.NewCertPool()
 	roots.AddCert(got.Certificate())
@@ -747,6 +791,49 @@ func TestTheExporterReachesItsEndpointUnderItsTransport(t *testing.T) {
 
 	if reported := got.records(); len(reported) != 1 {
 		t.Errorf("%d records after the baseline's turn, want the 1 of before", len(reported))
+	}
+
+	// An endpoint the Transport trusts, known by a key its zero level does
+	// not take: refused for that until the program names a level that does.
+	lesser := secured(t, true)
+
+	roots = x509.NewCertPool()
+	roots.AddCert(lesser.Certificate())
+
+	// Its own errors: the exporter before left more than was read of it.
+	refused := make(chan error, 8)
+
+	config = lesser.config()
+	config.Transport = xhttp.Config{Roots: roots}
+	config.OnError = func(err error) { refused <- err }
+
+	strict := telemetry.New(config)
+
+	slog.New(strict.Handler(nil)).Info("to an endpoint known by a key the zero level does not take")
+
+	_ = strict.Shutdown(t.Context())
+
+	select {
+	case err := <-refused:
+		if !errors.Is(err, xhttp.ErrWeakKey) || !errors.Is(err, telemetry.ErrExport) {
+			t.Errorf("at the zero level of keys: %v, want the endpoint refused for its key", err)
+		}
+	default:
+		t.Error("at the zero level of keys: nothing was refused")
+	}
+
+	taken := make(chan error, 8)
+
+	config.Transport = xhttp.Config{Roots: roots, Certificates: xhttp.AnyKeys}
+	config.OnError = func(err error) { taken <- err }
+
+	named := telemetry.New(config)
+
+	slog.New(named.Handler(nil)).Info("to the same endpoint, at a level that takes its key")
+	shutdown(t, named)
+
+	if reported := lesser.records(); len(reported) != 1 || len(taken) != 0 {
+		t.Errorf("with AnyKeys named: %d records, %d errors; want the 1 sent then, and none", len(reported), len(taken))
 	}
 }
 

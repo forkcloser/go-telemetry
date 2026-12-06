@@ -104,6 +104,13 @@ func answeredWith(t *testing.T, count int, answer []byte, kind string) (*receive
 	return got, told.all()
 }
 
+// refused is the whole of the error OnError is told of a request got did not
+// take, in whole or in part: ErrExport's words, its address, and what it did
+// with the request.
+func refused(got *receiver, did string) string {
+	return telemetry.ErrExport.Error() + ": " + got.URL + did
+}
+
 // TestRecordsTheEndpointRejectsAreDroppedAndTold: an endpoint that takes a
 // request and says it rejected two of its records has two counted as dropped
 // and its reason told, once, and is not sent the request again.
@@ -120,8 +127,8 @@ func TestRecordsTheEndpointRejectsAreDroppedAndTold(t *testing.T) {
 
 	const want = "/v1/logs rejected 2 of the items it was sent: two of them are too old"
 
-	if said := told[0].Error(); !errors.Is(told[0], telemetry.ErrExport) || !strings.HasSuffix(said, want) {
-		t.Errorf("OnError was told %q, want an ErrExport that ends in %q", said, want)
+	if said := told[0].Error(); !errors.Is(told[0], telemetry.ErrExport) || said != refused(got, want) {
+		t.Errorf("OnError was told %q, want an ErrExport that reads %q", said, refused(got, want))
 	}
 
 	if dropped := got.dropped(); dropped != turned {
@@ -190,13 +197,13 @@ func TestTheRejectedAreCountedWithinTheBatch(t *testing.T) {
 				t.Errorf("%d records counted as dropped, want %d of %d rejected", dropped, min(count, logged), count)
 			}
 
-			want := "rejected " + strconv.FormatInt(count, 10) + " of the items it was sent"
+			want := "/v1/logs rejected " + strconv.FormatInt(count, 10) + " of the items it was sent"
 			if said != "" {
 				want += ": " + said
 			}
 
-			if len(told) != 1 || !strings.HasSuffix(told[0].Error(), want) {
-				t.Errorf("OnError was told %v, want once and ending in %q", told, want)
+			if len(told) != 1 || told[0].Error() != refused(got, want) {
+				t.Errorf("OnError was told %v, want once, %q", told, refused(got, want))
 			}
 		})
 	}
@@ -310,9 +317,10 @@ func TestAnAnswerThatIsNotReadIsAFailure(t *testing.T) {
 
 			got, told := answeredWith(t, 1, sent.body, "")
 
-			if len(told) != 1 || !errors.Is(told[0], telemetry.ErrExport) ||
-				!strings.HasSuffix(told[0].Error(), sent.want) {
-				t.Errorf("OnError was told %v, want once, an ErrExport that ends in %q", told, sent.want)
+			// The address and what happened, and no word that the endpoint
+			// did not take the batch: it took it.
+			if len(told) != 1 || !errors.Is(told[0], telemetry.ErrExport) || told[0].Error() != got.URL+sent.want {
+				t.Errorf("OnError was told %v, want once, an ErrExport that reads %q", told, got.URL+sent.want)
 			}
 
 			if dropped, failed := got.dropped(), got.sum("telemetry.export.failed"); dropped != 0 || failed != 1 {
@@ -353,8 +361,8 @@ func TestAnAnswerCutOnItsWayIsAFailure(t *testing.T) {
 
 	// Once: the request of metrics has an empty answer, and none to cut.
 	if errs := told.all(); len(errs) != 1 || !errors.Is(errs[0], telemetry.ErrExport) ||
-		!strings.HasSuffix(errs[0].Error(), want) {
-		t.Errorf("OnError was told %v, want once, an ErrExport that ends in %q", errs, want)
+		errs[0].Error() != got.URL+want {
+		t.Errorf("OnError was told %v, want once, an ErrExport that reads %q", errs, got.URL+want)
 	}
 
 	if dropped := got.dropped(); dropped != 0 {
@@ -392,8 +400,8 @@ func TestARefusalLongerThanIsReadIsNotSentAgain(t *testing.T) {
 	const want = "/v1/logs answered 503 Service Unavailable with more than 4 MiB, which is not read"
 
 	if errs := told.all(); len(errs) != 1 || !errors.Is(errs[0], telemetry.ErrExport) ||
-		!strings.HasSuffix(errs[0].Error(), want) {
-		t.Errorf("OnError was told %v, want once, an ErrExport that ends in %q", errs, want)
+		errs[0].Error() != refused(got, want) {
+		t.Errorf("OnError was told %v, want once, an ErrExport that reads %q", errs, refused(got, want))
 	}
 
 	if dropped := got.dropped(); dropped != 1 {
@@ -433,8 +441,8 @@ func TestDataPointsTheEndpointRejectsAreTold(t *testing.T) {
 	const want = "/v1/metrics rejected 4 of the items it was sent: out of range"
 
 	if errs := told.all(); len(errs) != 1 || !errors.Is(errs[0], telemetry.ErrExport) ||
-		!strings.HasSuffix(errs[0].Error(), want) {
-		t.Errorf("OnError was told %v, want once, an ErrExport that ends in %q", errs, want)
+		errs[0].Error() != refused(got, want) {
+		t.Errorf("OnError was told %v, want once, an ErrExport that reads %q", errs, refused(got, want))
 	}
 }
 
@@ -538,8 +546,8 @@ func TestAnErrorEndsWithWhatTheEndpointSays(t *testing.T) {
 
 			errs := told.all()
 			if len(errs) != 1 || !errors.Is(errs[0], telemetry.ErrExport) ||
-				!strings.HasSuffix(errs[0].Error(), sent.want) {
-				t.Errorf("OnError was told %q, want once, an ErrExport that ends in %q", errs, sent.want)
+				errs[0].Error() != refused(got, sent.want) {
+				t.Errorf("OnError was told %q, want once, an ErrExport that reads %q", errs, refused(got, sent.want))
 			}
 		})
 	}

@@ -204,13 +204,10 @@ func report(ctx context.Context, config Config, ended crash) {
 	switch some, took := errors.AsType[*partly](err); {
 	case err == nil:
 	case took && some.lost == 0:
-		// Without the error's own start, which says the endpoint did not
-		// take what it took.
 		fmt.Fprintf(
 			os.Stderr,
-			"telemetry: the report of this crash was sent, and whether the endpoint kept it is not known: %s %s\n",
-			some.address,
-			some.why,
+			"telemetry: the report of this crash was sent, and whether the endpoint kept it is not known: %v\n",
+			err,
 		)
 	default:
 		fmt.Fprintf(os.Stderr, "telemetry: the report of this crash was not delivered: %v\n", err)

@@ -691,7 +691,16 @@ type partly struct {
 	why  string
 }
 
-func (p *partly) Error() string { return fmt.Sprintf("%v: %s %s", ErrExport, p.address, p.why) }
+// Error is ErrExport's words and what the endpoint rejected; or, of an
+// answer that was not read, that alone: the endpoint took the request, and
+// whether it kept the batch is not known.
+func (p *partly) Error() string {
+	if p.lost == 0 {
+		return p.address + " " + p.why
+	}
+
+	return fmt.Sprintf("%v: %s %s", ErrExport, p.address, p.why)
+}
 
 func (*partly) Unwrap() error { return ErrExport }
 

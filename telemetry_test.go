@@ -62,6 +62,14 @@ type receiver struct {
 	// replyShort, when set, has a reply to a request that is taken say it is
 	// that many bytes longer than it is: one cut on its way.
 	replyShort int
+	// retryAfter, when set, is the Retry-After of every answer to a request
+	// that is not taken.
+	retryAfter string
+	// cut, when set, has every request go unanswered: its connection is
+	// closed instead.
+	cut bool
+	// came is when each request came, taken or not, by its path.
+	came map[string][]time.Time
 	// sentBytes is how many bytes the requests were as they came, and
 	// bodyBytes how many once they were no longer compressed.
 	sentBytes int
@@ -103,8 +111,15 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 
 		got.mu.Lock()
 		got.asked++
-		hold, answer, onLogs := got.hold, got.answer, got.onLogs
-		reply, kind := got.reply[r.URL.Path], got.replyType
+
+		if got.came == nil {
+			got.came = map[string][]time.Time{}
+		}
+
+		got.came[r.URL.Path] = append(got.came[r.URL.Path], time.Now())
+
+		hold, answer, onLogs, cut := got.hold, got.answer, got.onLogs, got.cut
+		reply, kind, retryAfter := got.reply[r.URL.Path], got.replyType, got.retryAfter
 
 		if r.URL.Path == "/v1/logs" && got.logsAnswer != 0 {
 			answer = got.logsAnswer
@@ -123,7 +138,17 @@ func stand(tb testing.TB, start func(http.Handler) *httptest.Server, complain fu
 			}
 		}
 
+		if cut {
+			// What net/http's server takes for a handler that gives up: it
+			// closes the connection and logs nothing.
+			panic(http.ErrAbortHandler)
+		}
+
 		if answer != 0 {
+			if retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
+
 			refuse(w, answer, reply, kind)
 
 			return
@@ -1108,4 +1133,54 @@ func FuzzALogRecord(f *testing.F) {
 			t.Errorf("the attribute %q is %q, of the value %q", key, stored, value)
 		}
 	})
+}
+
+// arrived waits until count requests for path have come to the stand-in, and
+// returns when the first count of them did.
+func (r *receiver) arrived(t *testing.T, path string, count int) []time.Time {
+	t.Helper()
+
+	for deadline := time.Now().Add(patient); ; time.Sleep(time.Millisecond) {
+		r.mu.Lock()
+		came := append([]time.Time(nil), r.came[path]...)
+		r.mu.Unlock()
+
+		if len(came) >= count {
+			return came[:count]
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests for %s came, want %d", len(came), path, count)
+		}
+	}
+}
+
+// requests is how many requests for path have come to the stand-in.
+func (r *receiver) requests(path string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return len(r.came[path])
+}
+
+// back has the stand-in take every request again, so that an exporter has
+// nothing left when it stops.
+func (r *receiver) back() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.answer, r.logsAnswer, r.cut, r.retryAfter = 0, 0, false, ""
+}
+
+// turnedAway is a stand-in that takes no request for now, in one way.
+func turnedAway(t *testing.T, how func(*receiver)) *receiver {
+	t.Helper()
+
+	got := receive(t)
+
+	got.mu.Lock()
+	how(got)
+	got.mu.Unlock()
+
+	return got
 }

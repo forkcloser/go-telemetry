@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -746,5 +747,101 @@ func TestTheExporterReachesItsEndpointUnderItsTransport(t *testing.T) {
 
 	if reported := got.records(); len(reported) != 1 {
 		t.Errorf("%d records after the baseline's turn, want the 1 of before", len(reported))
+	}
+}
+
+// TestTheStatusesSentAgainForAreOTLPs: a batch the endpoint answers 429, 502,
+// 503 or 504 is kept and sent again; one it answers with any other status
+// that is no 2xx, a 408 and a 500 among them, is sent once and dropped.
+func TestTheStatusesSentAgainForAreOTLPs(t *testing.T) {
+	t.Parallel()
+
+	again := []int{
+		http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+	}
+
+	for _, status := range []int{
+		http.StatusMultipleChoices, http.StatusNotModified, http.StatusBadRequest, http.StatusUnauthorized,
+		http.StatusForbidden, http.StatusNotFound, http.StatusRequestTimeout, http.StatusConflict,
+		http.StatusRequestEntityTooLarge, http.StatusTooEarly, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusNotImplemented, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusHTTPVersionNotSupported,
+		http.StatusInsufficientStorage,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+
+			got := turnedAway(t, func(got *receiver) { got.logsAnswer = status })
+			exporter := telemetry.New(got.config())
+
+			slog.New(exporter.Handler(nil)).Info("answered", "status", status)
+
+			kept := slices.Contains(again, status)
+			if kept {
+				got.arrived(t, logsPath, 2)
+				got.back()
+			}
+
+			shutdown(t, exporter)
+
+			received, dropped, sent := len(got.records()), got.dropped(), got.requests(logsPath)
+
+			switch {
+			case kept && (received != 1 || dropped != 0):
+				t.Errorf("%d records received and %d counted as dropped, want the record kept and sent again",
+					received, dropped)
+			case !kept && (received != 0 || dropped != 1 || sent != 1):
+				t.Errorf(
+					"%d records received, %d counted as dropped, %d requests of logs, want it sent once and dropped",
+					received,
+					dropped,
+					sent,
+				)
+			}
+		})
+	}
+}
+
+// TestNoRequestSaysOnTheWireThatItMayBeSentTwice: an exporter's requests are
+// marked for a transport as ones that may be sent again, and the mark is no
+// header: the endpoint sees none, but the one a program gives.
+func TestNoRequestSaysOnTheWireThatItMayBeSentTwice(t *testing.T) {
+	t.Parallel()
+
+	for name, given := range map[string][]string{
+		"no key of the program's": nil,
+		"a key of the program's":  {"the program's own"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := receive(t)
+
+			config := got.config()
+			if given != nil {
+				config.Headers = http.Header{"Idempotency-Key": given}
+			}
+
+			exporter := telemetry.New(config)
+
+			slog.New(exporter.Handler(nil)).Info("sent once")
+			shutdown(t, exporter)
+
+			got.mu.Lock()
+			defer got.mu.Unlock()
+
+			if len(got.headers) == 0 {
+				t.Fatal("no request came")
+			}
+
+			for _, header := range got.headers {
+				if key := header.Values(
+					"Idempotency-Key",
+				); len(key) != len(given) ||
+					len(key) == 1 && key[0] != given[0] {
+					t.Errorf("a request came with the Idempotency-Key %q, want %q", key, given)
+				}
+			}
+		})
 	}
 }

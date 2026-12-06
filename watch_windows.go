@@ -168,3 +168,7 @@ func given(role string, numbers []uintptr) bool {
 	return err == nil && uintptr(program) == numbers[1] &&
 		uintptr(os.Getppid()) == numbers[1] // #nosec G115 -- a process's number
 }
+
+// rejoined reports that no program here has a watcher to find again: the
+// watcher as a first process is Linux's.
+func rejoined([]uintptr) bool { return false }

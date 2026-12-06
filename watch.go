@@ -21,7 +21,8 @@ const (
 	// process is: the role, then the numbers the role needs, the descriptors
 	// or handles it was started with among them. It is a word between the
 	// two processes of one program, set by the one and taken out by the
-	// other, and the one thing this package reads of the environment: the
+	// other, but for roleAgain, which a program leaves for the image it may
+	// become; and the one thing this package reads of the environment: the
 	// program's arguments are the program's, and a second process has no
 	// other way to be told before its main has run. Set by anything but
 	// Watch it is not a role (assigned). Its name says what it is: internal,
@@ -31,8 +32,17 @@ const (
 	// output: the number of that, then the program's process.
 	roleWatcher = "watcher"
 	// roleProgram is the program under a watcher that is the first process:
-	// the number of its crash output, then of what tells it to go on.
+	// the number of its crash output, then of what tells it to go on; and,
+	// where the watcher could say them, the two numbers its crash output is
+	// found again by.
 	roleProgram = "program"
+	// roleAgain is that program once it has replaced itself with exec,
+	// which closed its crash output: the number of the program's process,
+	// which no process it starts has, then the watcher's process as /proc
+	// numbers it and the watcher's own descriptor of the crash output. It is
+	// the one role a process leaves in its environment, for the image it
+	// may become.
+	roleAgain = "again"
 )
 
 // Watch has the program's crashes reported: every end of it the Go runtime
@@ -69,7 +79,11 @@ const (
 // with its exit code, or with 128 and the number of the signal that killed
 // it. There it also reports an end by a signal nobody sent on purpose, the
 // kernel's kill for memory among them, as Windows' watcher reports an exit
-// with the status of a fault.
+// with the status of a fault. A program that replaces itself with exec is
+// the same process under the same watcher, which the image it becomes finds
+// again through /proc. The watcher is the one the first image started, and
+// reports with the Config that image called Watch with: the Config of a
+// later image's call, another endpoint or none, changes nothing of it.
 //
 // The watcher must outlive the program to report its crash. Where something
 // ends every process with the program, a container whose first process is
@@ -86,6 +100,14 @@ func Watch(config Config) {
 		watched(numbers)
 
 		return
+	case roleAgain:
+		// Under the watcher it had: or, when that one's crash output is not
+		// found again, as a program nothing watches yet.
+		if rejoined(numbers) {
+			remembered(numbers...)
+
+			return
+		}
 	case roleWatcher:
 		//revive:disable-next-line:deep-exit // this process is the watcher, and its whole run is this call
 		os.Exit(beside(config, numbers))
@@ -110,7 +132,10 @@ func Watch(config Config) {
 // The variable alone does not make a role: whoever starts a program can set
 // one, and a program that took its word would not run. A role is taken only
 // when what it names is what Watch gives the process it starts, which no
-// environment gives: see given.
+// environment gives: see given. The role of a program that has replaced
+// itself names nothing this process was given: it is taken only under a
+// first process that is this very program, as no environment makes another
+// one: see rejoined.
 func assigned() (string, []uintptr) {
 	role, list, _ := strings.Cut(os.Getenv(roleVariable), " ")
 	if role == "" {
@@ -256,15 +281,33 @@ func deliver(ctx context.Context, config Config, record []byte) error {
 	return err
 }
 
+// remembered leaves the role of a program that has replaced itself in the
+// environment, with its numbers. A process this one starts inherits it, and
+// is not the process it names: it takes no role of it, and takes it out.
+func remembered(numbers ...uintptr) {
+	fields := []string{roleAgain}
+	for _, number := range numbers {
+		fields = append(fields, strconv.FormatUint(uint64(number), 10))
+	}
+
+	_ = os.Setenv(roleVariable, strings.Join(fields, " "))
+}
+
 // watched is Watch in the program under a watcher that is the first process:
 // the runtime's crash text goes to the watcher, and the program goes on once
 // the watcher has closed its end of what the second number names, which it
 // does when the program has the terminal.
 func watched(numbers []uintptr) {
-	const needs = 2
+	const needs, withWatcher = 2, 4
 
-	if len(numbers) != needs {
+	if len(numbers) != needs && len(numbers) != withWatcher {
 		return
+	}
+
+	// For the image this one may replace itself with, which has none of
+	// this one's descriptors: exec keeps the environment, and the process.
+	if len(numbers) == withWatcher {
+		remembered(uintptr(os.Getpid()), numbers[2], numbers[3])
 	}
 
 	if err := crashOutput(os.NewFile(numbers[0], "crash output")); err != nil {

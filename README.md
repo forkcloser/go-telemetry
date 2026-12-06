@@ -106,9 +106,22 @@ What an exporter promises:
 Every request goes through [go-xhttp](https://github.com/forkcloser/go-xhttp),
 and through nothing else: the exporter makes clients of its own, one for the
 logs and one for the metrics, under `Config.Transport`, which is go-xhttp's
-configuration. Its zero value is
-https with a post-quantum hybrid key exchange only, and an endpoint that needs
-less is one the program says so of:
+configuration. Its zero value is go-xhttp's strictest: https, one key
+exchange, the curve P-384 with ML-KEM-1024, and an endpoint known by keys of
+ML-DSA-87 or of the curve P-521 from its root down. That is an endpoint under
+an authority of your own. An endpoint that needs less is one the program
+says so of. A collector of the public web, whose certificates no public
+authority issues on those keys:
+
+```go
+telemetry.Config{
+	Endpoint:  "https://collector.example.com",
+	Service:   "door",
+	Transport: xhttp.Config{TLS: xhttp.AnyHybrid, Certificates: xhttp.AnyKeys},
+}
+```
+
+And one reached in cleartext:
 
 ```go
 telemetry.Config{
@@ -117,6 +130,10 @@ telemetry.Config{
 	Transport: xhttp.Config{Cleartext: true},
 }
 ```
+
+What an endpoint is refused for is told to `OnError`, with go-xhttp's own
+error in it: `xhttp.ErrHandshakeRefused` for a key exchange the level does
+not take, `xhttp.ErrWeakKey` for a key.
 
 A program hands the exporter no client of its own and shares no connection
 with it. An endpoint its `Transport` sends nothing to, an `http` one without

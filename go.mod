@@ -1,9 +1,9 @@
 module github.com/forkcloser/go-telemetry
 
-go 1.26.0
+go 1.27.0
 
 require (
-	github.com/forkcloser/go-xhttp v0.0.0-20261206031508-5b07b11e3845
+	github.com/forkcloser/go-xhttp v0.0.0-20261206154233-e272fcedd787
 	github.com/klauspost/compress v1.20.5
 	go.opentelemetry.io/proto/otlp v1.11.1
 	golang.org/x/sys v0.50.0

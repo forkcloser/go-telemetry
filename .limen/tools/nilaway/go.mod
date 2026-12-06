@@ -2,7 +2,7 @@
 // which a shared tools module could not promise (book/tooling.md).
 module github.com/forkcloser/go-telemetry/tools/nilaway
 
-go 1.26.0
+go 1.27.0
 
 tool go.uber.org/nilaway/cmd/nilaway
 

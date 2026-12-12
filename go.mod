@@ -6,7 +6,7 @@ require (
 	github.com/forkcloser/go-xhttp v0.0.0-20261206183941-9eb57732f38e
 	github.com/klauspost/compress v1.20.5
 	go.opentelemetry.io/proto/otlp v1.11.1
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 )
 

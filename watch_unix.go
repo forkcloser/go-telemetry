@@ -127,20 +127,20 @@ func ending(ended *crash, _ []uintptr) bool {
 // program then would run it a second time.
 //
 // A program under a first process has that process as its parent, and a
-// pipe under each of its two numbers.
+// pipe under each of its first two numbers. Once it has replaced itself it
+// has neither pipe, and is still that process's child, and the process the
+// role names: which a process it started, with its environment, is not.
 func given(role string, numbers []uintptr) bool {
-	const pair = 2
+	const pair, again, withWatcher = 2, 3, 4
 
-	if len(numbers) != pair {
-		return false
-	}
-
-	switch role {
-	case roleWatcher:
+	switch {
+	case role == roleWatcher && len(numbers) == pair:
 		return numbers[0] == standard && numbers[1] > 1 && pipe(numbers[0])
-	case roleProgram:
+	case role == roleProgram && (len(numbers) == pair || len(numbers) == withWatcher):
 		return underFirst() && numbers[0] >= standard && numbers[1] >= standard && numbers[0] != numbers[1] &&
 			pipe(numbers[0]) && pipe(numbers[1])
+	case role == roleAgain && len(numbers) == again:
+		return underFirst() && numbers[0] == uintptr(os.Getpid()) // #nosec G115 -- a process's number
 	default:
 		return false
 	}

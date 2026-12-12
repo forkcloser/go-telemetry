@@ -3,13 +3,16 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -83,13 +86,22 @@ func above(config Config) (int, error) {
 	// started with, where a list of files to pass would renumber them all.
 	given, err := copies(output, heard)
 
-	_, _ = output.Close(), heard.Close()
+	_ = heard.Close()
 
 	if err != nil {
-		_ = word.Close()
+		_, _ = output.Close(), word.Close()
 
 		return 0, err
 	}
+
+	// This process's own end of the crash output is kept until the program
+	// has ended. A program that replaces itself with exec closes its end as
+	// it does, and opens the pipe again from the image it has become: with
+	// no end left open meanwhile the text would have ended there, and what
+	// the next image printed of its crash would have had no reader.
+	defer func() { _ = output.Close() }()
+
+	role := roleProgram + " " + strconv.Itoa(given[0]) + " " + strconv.Itoa(given[1]) + foundAgain(output)
 
 	// Before the program starts, so that no signal falls between the two.
 	children := make(chan os.Signal, 1)
@@ -105,8 +117,7 @@ func above(config Config) (int, error) {
 
 	// #nosec G702 -- this very program, with its own arguments.
 	program, err := os.StartProcess(self, os.Args, &os.ProcAttr{
-		Env: append(os.Environ(),
-			roleVariable+"="+roleProgram+" "+strconv.Itoa(given[0])+" "+strconv.Itoa(given[1])),
+		Env:   append(os.Environ(), roleVariable+"="+role),
 		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
 		// A group of its own, which gets the terminal below.
 		Sys: &syscall.SysProcAttr{Setpgid: true},
@@ -166,6 +177,9 @@ func above(config Config) (int, error) {
 
 	status := tended.wait(children)
 
+	// The program has ended: with this end closed, the text has too.
+	_ = output.Close()
+
 	ended := crash{pid: pid}
 
 	select {
@@ -189,6 +203,120 @@ func above(config Config) (int, error) {
 	}
 
 	return code, nil
+}
+
+// foundAgain is what a role ends with to say where the program finds the
+// watcher's end of its crash output again, once it has replaced itself:
+// this process as /proc numbers it, which is not 1 where /proc is of another
+// namespace of processes than this one, and the descriptor. With no /proc it
+// is nothing: the program is told neither, and one that replaces itself is
+// watched as a program nothing was watching.
+func foundAgain(output *os.File) string {
+	here, err := os.Readlink("/proc/self")
+	if err != nil {
+		return ""
+	}
+
+	number, err := strconv.Atoi(here)
+	if err != nil || number <= 0 {
+		return ""
+	}
+
+	return " " + strconv.Itoa(number) + " " + strconv.Itoa(int(output.Fd())) // #nosec G115 -- a descriptor's number
+}
+
+// rejoined is Watch in a program under a first process that has replaced
+// itself with exec: the image it has become has none of the descriptors the
+// first one was given, its crash output among them. It opens the watcher's
+// end of that pipe again, through /proc, and has the runtime write there. It
+// reports whether it did: where it could not, for want of a /proc or of the
+// right to read the watcher's, the program is one nothing watches.
+//
+// The numbers are an environment's word, and no role is taken at one. The
+// process they name is to be this one's parent, and the very program this
+// process is: a first process that is another program, whatever started the
+// container with, is no watcher of this package, and what it holds under
+// that descriptor is not a crash output. So a program that replaces itself
+// with another binary is not found again either.
+func rejoined(numbers []uintptr) bool {
+	const needs = 3
+
+	if len(numbers) != needs {
+		return false
+	}
+
+	watcher := "/proc/" + strconv.FormatUint(uint64(numbers[1]), 10)
+
+	// No process is numbered 0, which is also what parent says with no /proc.
+	if numbers[1] == 0 || parent() != numbers[1] || !sameProgram(watcher+"/exe", "/proc/self/exe") {
+		return false
+	}
+
+	// Not to wait: an open for writing waits on a pipe nobody reads.
+	descriptor, err := unix.Open(
+		watcher+"/fd/"+strconv.FormatUint(uint64(numbers[2]), 10),
+		unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC,
+		0,
+	)
+	if err != nil {
+		return false
+	}
+
+	// A pipe, as the crash output is; and one a write waits on, as the
+	// runtime's are to: a text cut where the pipe was full is no text.
+	if !pipe(uintptr(descriptor)) ||
+		unix.SetNonblock(descriptor, false) != nil { // #nosec G115 -- a descriptor's number
+		_ = unix.Close(descriptor)
+
+		return false
+	}
+
+	return crashOutput(os.NewFile(uintptr(descriptor), "crash output")) == nil // #nosec G115 -- a descriptor's number
+}
+
+// parent is this process's parent as /proc numbers it, and 0 when /proc
+// does not say: the fourth field of its stat, after the name of the
+// program, which is between brackets and may hold anything, a bracket too.
+func parent() uintptr {
+	stat, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return 0
+	}
+
+	_, after, found := bytes.CutLast(stat, []byte(")"))
+	if !found {
+		return 0
+	}
+
+	// Its state, one letter, then its parent.
+	const state, parent = 0, 1
+
+	fields := strings.Fields(string(after))
+	if len(fields) <= parent || len(fields[state]) != 1 {
+		return 0
+	}
+
+	// No wider than what it is kept in, as assigned reads a role's numbers.
+	number, err := strconv.ParseUint(fields[parent], 10, strconv.IntSize)
+	if err != nil || number > math.MaxInt {
+		return 0
+	}
+
+	return uintptr(number)
+}
+
+// sameProgram reports whether two paths are of one file: the binary a
+// process runs, as /proc has it, which is that file still once it has been
+// replaced or removed under its name.
+func sameProgram(one, other string) bool {
+	first, err := os.Stat(one)
+	if err != nil {
+		return false
+	}
+
+	second, err := os.Stat(other)
+
+	return err == nil && os.SameFile(first, second)
 }
 
 // yield gives the program what is its alone, once it has started: the

@@ -8,6 +8,7 @@ package telemetry_test
 // container runtime does, where the kernel lets them.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,7 +33,27 @@ const (
 	endsAfterAMoment = helper + "ends after a moment"
 	// What follows it is the way of the program this process then becomes.
 	ignoringAHangup = helper + "ignores a hangup, then "
+	// A process that starts another and ends, which leaves that one to the
+	// first process; and that other one, which becomes a program that
+	// faults once the first process is its parent.
+	leavesAnOrphanThatFaults = helper + "leaves an orphan that faults"
+	faultsOnceAnOrphan       = helper + "faults once it is an orphan"
+	// A first process that is no watcher: it starts the program named by
+	// programFile, which is another binary than its own, and goes on for a
+	// moment after it. And that program, which gives itself the role of one
+	// that has replaced itself, as an environment would, and faults.
+	startsAnotherProgram  = helper + "is a first process that starts another program"
+	takesTheRoleOfAnother = helper + "gives itself a role under that first process, then faults"
 )
+
+// programFile is the variable a first process that is no watcher reads the
+// program it starts from.
+const programFile = "TELEMETRY_TEST_PROGRAM_FILE"
+
+// replacing is the way of a program that, once it is watched, replaces
+// itself with exec, as one that restarts in place does. What follows it is
+// the way of the program it becomes.
+const replacing = "replaces itself, then "
 
 // onlyHere is the ways a program ends, or goes on, that only Linux has.
 func onlyHere(way string) int {
@@ -39,7 +61,33 @@ func onlyHere(way string) int {
 		return ignoring(then)
 	}
 
+	if then, found := strings.CutPrefix(way, replacing); found {
+		return become(then)
+	}
+
 	switch way {
+	case startsAnotherProgram:
+		return another()
+	case takesTheRoleOfAnother:
+		// The process this is, its parent as /proc numbers it, and the
+		// first of its parent's descriptors that is a pipe: its output.
+		role := fmt.Sprintf("again %d %d 1", os.Getpid(), numbered(parentField))
+		if err := os.Setenv(roleVariable, role); err != nil {
+			return 1
+		}
+
+		return become("faults")
+	case leavesAnOrphanThatFaults:
+		return started(faultsOnceAnOrphan)
+	case faultsOnceAnOrphan:
+		// Its parent ends as soon as it has started it.
+		for deadline := time.Now().Add(patient); os.Getppid() != 1; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				return 1
+			}
+		}
+
+		return become("faults")
 	case leavesAChild:
 		// The child goes on for a moment after its parent has ended.
 		child := exec.CommandContext(context.Background(), os.Args[0])
@@ -85,6 +133,46 @@ func onlyHere(way string) int {
 
 			return 1
 		}
+	case "has a child of itself fault":
+		// With this program's environment, and so with whatever Watch left
+		// there for the image this program may become.
+		if err := os.Setenv(programVariable, "faults"); err != nil {
+			fmt.Fprintln(os.Stdout, err)
+
+			return 1
+		}
+
+		child := exec.CommandContext(context.Background(), os.Args[0])
+		child.Env = os.Environ()
+
+		// It ends as a fault ends a program: with 2.
+		if exit, failed := errors.AsType[*exec.ExitError](child.Run()); !failed || exit.ExitCode() != 2 {
+			fmt.Fprintln(os.Stdout, "the child did not fault")
+
+			return 1
+		}
+	case "has an orphan of itself fault":
+		// A process this program is not the parent of, whose parent is the
+		// first process as this program's is, with this program's
+		// environment: all that tells the two apart is which process it is.
+		if err := os.Setenv(programVariable, leavesAnOrphanThatFaults); err != nil {
+			fmt.Fprintln(os.Stdout, err)
+
+			return 1
+		}
+
+		between := exec.CommandContext(context.Background(), os.Args[0])
+		between.Env = os.Environ()
+
+		if err := between.Run(); err != nil {
+			fmt.Fprintln(os.Stdout, err)
+
+			return 1
+		}
+
+		// The time for the orphan to become the program that faults, and
+		// for what it printed of that to be where it was sent.
+		time.Sleep(2 * time.Second)
 	case "leaves an orphan":
 		return orphaned()
 	case "is stopped from its terminal":
@@ -96,6 +184,87 @@ func onlyHere(way string) int {
 	}
 
 	return 0
+}
+
+// parentField is the field of /proc's stat that is a process's parent,
+// counted from the one after the program's name.
+const parentField = 1
+
+// numbered is a field of this process's /proc stat after the program's
+// name, as a number.
+func numbered(field int) int {
+	stat, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return 0
+	}
+
+	_, after, _ := bytes.CutLast(stat, []byte(")"))
+
+	fields := strings.Fields(string(after))
+	if len(fields) <= field {
+		return 0
+	}
+
+	number, _ := strconv.Atoi(fields[field])
+
+	return number
+}
+
+// another is a first process that is no watcher of this package's: it
+// starts the program its environment names, another binary than its own,
+// in the way of one that takes a role an environment gave it, and goes on
+// for long enough after it for a watcher beside that program to report.
+func another() int {
+	if err := os.Setenv(programVariable, takesTheRoleOfAnother); err != nil {
+		return 1
+	}
+
+	program := exec.CommandContext(context.Background(), os.Getenv(programFile))
+	program.Env = os.Environ()
+	program.Stdout, program.Stderr = os.Stdout, os.Stderr
+
+	_ = program.Run()
+
+	time.Sleep(3 * time.Second)
+
+	return 0
+}
+
+// started starts this program again in a way, with this process's
+// environment, and does not wait for it.
+func started(way string) int {
+	if err := os.Setenv(programVariable, way); err != nil {
+		fmt.Fprintln(os.Stdout, err)
+
+		return 1
+	}
+
+	child := exec.CommandContext(context.Background(), os.Args[0])
+	child.Env = os.Environ()
+
+	if err := child.Start(); err != nil {
+		fmt.Fprintln(os.Stdout, err)
+
+		return 1
+	}
+
+	return 0
+}
+
+// become replaces this process with the program in the way then, in place.
+func become(then string) int {
+	// Set, not added: of a name that comes twice the first is the one read.
+	if err := os.Setenv(programVariable, then); err != nil {
+		fmt.Fprintln(os.Stdout, err)
+
+		return 1
+	}
+
+	err := syscall.Exec(os.Args[0], os.Args, os.Environ())
+
+	fmt.Fprintln(os.Stdout, err)
+
+	return 1
 }
 
 // ignoring has this process ignore a hangup and become the program in the
@@ -269,6 +438,124 @@ func TestTheFirstProcessReportsACrash(t *testing.T) {
 		attrs["process.exit.code"] != nil || attrs["exception.stacktrace"] != nil {
 		t.Errorf("a kill: type %v, signal %v, exit code %v, stack %v",
 			attrs["exception.type"], attrs["crash.signal"], attrs["process.exit.code"], attrs["exception.stacktrace"])
+	}
+}
+
+// TestAProgramThatReplacesItselfKeepsItsWatcher: a program that replaces
+// itself with exec, once or twice, is the same process under the same first
+// process, which reports the crash of the image it has become: one record,
+// of the program's process, with the code it exited with. That code is what
+// tells whose report it is: a watcher the new image started beside itself,
+// which is what there was, is not told how the program ended, and may be
+// ended with everything else before it has reported at all.
+func TestAProgramThatReplacesItselfKeepsItsWatcher(t *testing.T) {
+	t.Parallel()
+
+	for name, way := range map[string]string{
+		"once":                             replacing + "faults",
+		"twice":                            replacing + replacing + "faults",
+		"then panics in another goroutine": replacing + "panics in another goroutine",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := receive(t)
+
+			ran := firstProgram(t, way, got.URL)
+			_, attrs := crashed(t, got, ran)
+
+			if ran.status != 2 || attrs["process.exit.code"] != int64(2) ||
+				attrs["process.pid"] != int64(ran.programPID(t)) || text(attrs["exception.stacktrace"]) == "" {
+				t.Errorf("%s, reported with exit code %v of process %v, and a stack of %d bytes\n%s",
+					ran.ended, attrs["process.exit.code"], attrs["process.pid"],
+					len(text(attrs["exception.stacktrace"])), ran.output)
+			}
+		})
+	}
+}
+
+// TestARoleAnEnvironmentGivesIsNotTaken: under a first process that is
+// another program, as an init is, a program whose environment says it has
+// replaced itself, and names that first process and a pipe it holds, is not
+// taken at its word: it starts a watcher as any program does, which reports
+// its crash. Taken at its word it would have had none, and written what the
+// runtime prints of the crash to that pipe.
+//
+//nolint:paralleltest // a process started meanwhile holds the copy open, and the copy is then "text file busy"
+func TestARoleAnEnvironmentGivesIsNotTaken(t *testing.T) {
+	// Not in parallel with the others. The copy is written here and then
+	// run, and a process another test starts in between holds the copy open
+	// for writing until it has become its own program: for that moment the
+	// kernel refuses to run the copy, "text file busy". No other test of
+	// this package starts a process while one that is not parallel runs.
+
+	// The first process is a copy of this binary: another file.
+	binary, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	copied := filepath.Join(t.TempDir(), "another")
+
+	if err = os.WriteFile(copied, binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	got := receive(t)
+
+	again, output := prepare(t, startsAnotherProgram, got.URL, programFile+"="+os.Args[0])
+	again.Path, again.Args = copied, []string{copied}
+
+	asFirst(t, again)
+
+	ran := finish(t, again, output)
+
+	reported := got.records()
+	if ran.status != 0 || len(reported) != 1 {
+		t.Fatalf("the first process %s, and %d records were reported; want the one of the crash\n%s",
+			ran.ended, len(reported), ran.output)
+	}
+
+	// A watcher beside a program is not told how it ended: the first
+	// process's would have said.
+	if attrs := mapped(
+		reported[0].GetAttributes(),
+	); attrs["exception.type"] == nil ||
+		attrs["process.exit.code"] != nil {
+		t.Errorf("the crash was reported as %v with exit code %v, want a fault and no exit code\n%s",
+			attrs["exception.type"], attrs["process.exit.code"], ran.output)
+	}
+}
+
+// TestAProcessTheProgramStartsIsNotTheProgram: what Watch leaves in the
+// environment for the image a program may become is inherited by every
+// process the program starts, which is another process: its child, and one
+// its child left to the first process, which has the first process for its
+// parent as the program has. The crash of neither is the program's: the
+// first process reports none of the program, which ends as it would.
+func TestAProcessTheProgramStartsIsNotTheProgram(t *testing.T) {
+	t.Parallel()
+
+	for _, way := range []string{"has a child of itself fault", "has an orphan of itself fault"} {
+		t.Run(way, func(t *testing.T) {
+			t.Parallel()
+
+			got := receive(t)
+
+			ran := firstProgram(t, way, got.URL)
+			if ran.status != 0 {
+				t.Fatalf("the program %s\n%s", ran.ended, ran.output)
+			}
+
+			// The other process's own watcher, beside it, may have its report
+			// through before the first process exits, or not: none is of the
+			// program.
+			for _, record := range got.records() {
+				if pid := mapped(record.GetAttributes())["process.pid"]; pid == int64(ran.programPID(t)) {
+					t.Errorf("a crash of the program, process %v, was reported: it had none\n%s", pid, ran.output)
+				}
+			}
+		})
 	}
 }
 

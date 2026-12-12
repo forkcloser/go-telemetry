@@ -178,7 +178,12 @@ every signal it is sent, gives it the terminal when there is one, waits for
 the processes left to it, and exits as the program did, with its exit code or
 with 128 and the number of the signal that killed it. It keeps none of the
 files the container was started with, nor the program's standard input and
-output: a socket the program listened on is free when the program ends.
+output: a socket the program listened on is free when the program ends. A
+program that replaces itself with `exec`, to restart in place, is the same
+process under the same watcher: the image it becomes finds the watcher
+again, and its crash is reported as the first one's would have been, with
+the `Config` the first image called `Watch` with, whatever the later one
+calls it with.
 
 What is reported:
 
@@ -231,8 +236,25 @@ alone it changes nothing: a process takes a role only when it was also
 started with what `Watch` starts it with, a pipe under the number the role
 names.
 
+One process leaves it in its environment: the program under a watcher that
+is the first process of a container, for the image it may replace itself
+with, which is told by it where the watcher is. It names that process by
+its number. A process the program starts inherits it and is another
+process: it takes no role of it, and when it calls `Watch` itself takes it
+out. Nor does that word make a role where nothing of the kind happened: it
+is taken only by the process it names, whose parent is the first process
+of its container and runs this very program. Under any other first
+process, an `init` that started the program for one, it changes nothing.
+
 ### Limits
 
+- **A program that replaces itself finds its watcher through `/proc`,** and
+  when it is still the same program. In a container with no `/proc`; once
+  the program has given up the user, the group or the capabilities it was
+  started with, and may no longer read the first process's; or when what it
+  replaces itself with is another binary, a newer one among them: the image
+  it becomes starts a watcher beside itself, which the kernel ends with the
+  container, and its report is sent only if it is sent by then.
 - **The watcher must outlive the program.** Where something ends every
   process with the program, a container whose first process is another
   (`docker run --init`, a shell that starts the program), a Windows job
